@@ -174,6 +174,27 @@ int tensor_test_main(void) {
         CHECK("byte_size_i8",  shape_byte_size(&s1, DT_I8)  == 100 * 200 * 1);
     }
 
+    // ── Test 6: padded row stride and TENSOR_AT ─────────────────────────────
+    //
+    // 3 fp32 columns = 12 bytes, padded to a 32-byte row stride. The old
+    // tensor_offset ignored the padding and put row 1 at byte 12.
+    {
+        Arena a = arena_create(1 << 16);
+        Shape s = { .n = 2, .d = { 4, 3 } };
+        Tensor t = tensor_alloc(&a, s, DT_F32);
+        CHECK("padded_alloc", t.data != NULL);
+        CHECK("padded_stride_32", t.stride_b == 32);
+
+        u32 i1[2] = { 1, 0 };
+        CHECK("padded_offset_bytes", tensor_offset(&t, i1) == 32);
+
+        fp32* p = TENSOR_AT_T(t, fp32, 1, 0);
+        *p = 42.0f;
+        CHECK("tensor_at_row1", ((fp32*)(t.data + 32))[0] == 42.0f);
+
+        arena_destroy(&a);
+    }
+
     // Summary
     {
         char buf[64];

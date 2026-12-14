@@ -5,11 +5,11 @@
 // backprop through large FFN layers). Inference uses our hand-written
 // kernels — they're faster than any BLAS for small per-layer sizes.
 //
-// We support two BLAS providers, selected at build time:
-//   * OpenBLAS (MIT, BSD-3) — default
-//   * Intel MKL (BSD-like for headers, free for use) — requires oneAPI
+// This header is a stub. Nothing includes it yet.
 //
-// We never use Level Zero, CUDA, ROCm, OpenCL, or SYCL. CPU only.
+// The freestanding binary is CPU-only: it cannot link a shared BLAS and must
+// stay static. The iGPU is used through a separate hosted SYCL tool, not
+// through this header. See docs/oneapi.md for the working link line.
 //
 // The "raw" prefix here is a misnomer (these aren't syscalls); we keep
 // it for naming consistency with the runtime headers. Each provider
@@ -23,8 +23,6 @@
 
 #ifndef SPEKI_RAW_BLAS_H
 #define SPEKI_RAW_BLAS_H
-
-#include <stddef.h>
 
 // We include only the CBLAS header (no FORTRAN). The CBLAS API is what
 // OpenBLAS, MKL, and reference BLAS all implement.

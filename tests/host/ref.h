@@ -114,6 +114,75 @@ static double ref_exp_f64(double x) {
     return (double)ref_exp((ref_fp)x);
 }
 
+// ─── sin / cos ─────────────────────────────────────────────────────────────
+//
+// Same rule as exp: the reference must not share a method with the code under
+// test. mathf.h reduces by 2pi in fp64 and evaluates a Taylor series in fp64.
+// This reduces by 2pi in fp128 and evaluates a Taylor series in fp128, with pi
+// computed from Machin's formula rather than copied from a constant.
+
+// ref_atan_inv(n) — atan(1/n) by its Taylor series, in fp128.
+static ref_fp ref_atan_inv(int n) {
+    ref_fp z = 1.0q / (ref_fp)n;
+    ref_fp z2 = z * z;
+    ref_fp term = z;
+    ref_fp sum = 0.0q;
+    for (int k = 0; k < 400; k++) {
+        ref_fp add = term / (ref_fp)(2 * k + 1);
+        sum += (k & 1) ? -add : add;
+        term *= z2;
+        if (term == 0.0q) break;
+    }
+    return sum;
+}
+
+// ref_pi — Machin: pi = 16*atan(1/5) - 4*atan(1/239).
+static ref_fp ref_pi(void) {
+    return 16.0q * ref_atan_inv(5) - 4.0q * ref_atan_inv(239);
+}
+
+static ref_fp ref_two_pi(void) {
+    static ref_fp v;
+    static int init;
+    if (!init) { v = 2.0q * ref_pi(); init = 1; }
+    return v;
+}
+
+// ref_sin / ref_cos — reduce by 2pi in fp128, then Taylor.
+static ref_fp ref_sin(ref_fp x) {
+    if (x != x) return x;
+    ref_fp tp = ref_two_pi();
+    ref_fp kf = x / tp;
+    long k = (long)(kf >= 0 ? kf + 0.5q : kf - 0.5q);
+    x -= (ref_fp)k * tp;
+    ref_fp x2 = x * x;
+    ref_fp term = x;
+    ref_fp sum = x;
+    for (int n = 1; n < 80; n++) {
+        term *= -x2 / (ref_fp)((2 * n) * (2 * n + 1));
+        sum += term;
+        if (term == 0.0q) break;
+    }
+    return sum;
+}
+
+static ref_fp ref_cos(ref_fp x) {
+    if (x != x) return x;
+    ref_fp tp = ref_two_pi();
+    ref_fp kf = x / tp;
+    long k = (long)(kf >= 0 ? kf + 0.5q : kf - 0.5q);
+    x -= (ref_fp)k * tp;
+    ref_fp x2 = x * x;
+    ref_fp term = 1.0q;
+    ref_fp sum = 1.0q;
+    for (int n = 1; n < 80; n++) {
+        term *= -x2 / (ref_fp)((2 * n - 1) * (2 * n));
+        sum += term;
+        if (term == 0.0q) break;
+    }
+    return sum;
+}
+
 // ─── Small utilities, also libc-free ───────────────────────────────────────
 
 static double ref_fabs(double x) {

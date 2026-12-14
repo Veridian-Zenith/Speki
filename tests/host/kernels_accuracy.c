@@ -257,11 +257,47 @@ static void test_softmax(void) {
           "softmax([100,-100,...]) = [1,0,...]");
 }
 
+// ─── sin / cos ─────────────────────────────────────────────────────────────
+
+static void test_trig(void) {
+    printf("sin/cos:\n");
+
+    double worst_s = 0.0, worst_c = 0.0, xs = 0.0, xc = 0.0;
+    for (int i = -20000; i <= 20000; i++) {
+        double x = (double)i * 0.01;
+        double es = ref_fabs((double)speki_sind(x) - (double)ref_sin((ref_fp)x));
+        double ec = ref_fabs((double)speki_cosd(x) - (double)ref_cos((ref_fp)x));
+        if (es > worst_s) { worst_s = es; xs = x; }
+        if (ec > worst_c) { worst_c = ec; xc = x; }
+    }
+    char d[160];
+    fmt(d, sizeof d, "max_abs_err=%.3e at x=%.2f", worst_s, xs);
+    check("sin_accuracy", worst_s < 2e-6, d);
+    fmt(d, sizeof d, "max_abs_err=%.3e at x=%.2f", worst_c, xc);
+    check("cos_accuracy", worst_c < 2e-6, d);
+
+    // Large arguments, where the 2pi reduction matters.
+    double big[] = {100.0, 1000.0, 12345.678, 100000.0};
+    int bad = 0;
+    for (unsigned i = 0; i < sizeof big / sizeof *big; i++) {
+        double x = big[i];
+        if (ref_fabs((double)speki_sind(x) - (double)ref_sin((ref_fp)x)) > 2e-6) bad++;
+        if (ref_fabs((double)speki_cosd(x) - (double)ref_cos((ref_fp)x)) > 2e-6) bad++;
+    }
+    fmt(d, sizeof d, "%d bad of %zu", bad, 2 * (sizeof big / sizeof *big));
+    check("trig_large_args", bad == 0, d);
+
+    // Past the documented limit the result must be NaN, not a wrong number.
+    check("trig_arg_limit_is_nan", ref_isnan((double)speki_sind(1e9)),
+          "sin(1e9) = NaN");
+}
+
 int main(void) {
     printf("speki kernel accuracy (reference = independent fp128 Taylor)\n\n");
     test_exp();
     test_silu();
     test_softmax();
+    test_trig();
     printf("\n%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

@@ -41,9 +41,10 @@
 #define SPEKI_EXP_HI 88.7
 #define SPEKI_EXP_LO -104.0
 
-// +inf. Built by the builtin so it is a compile-time constant in a
+// +inf and NaN. Built by the builtins so they are compile-time constants in a
 // freestanding TU with no libm.
 #define SPEKI_INF (__builtin_inff())
+#define SPEKI_NAN (__builtin_nan(""))
 
 // ─── 2^k by bit pattern ────────────────────────────────────────────────────
 //
@@ -199,7 +200,7 @@ static inline __m256 speki_exp8_ps(__m256 x) {
 // and swaps which polynomial is used. Four quadrants become one eighth of a
 // period, which is what lets the series stay short.
 //
-// The polynomial: Taylor to x^15 for sin and x^16 for cos. Degree is set by
+// The polynomial: Taylor to x^17 for sin and x^18 for cos. Degree is set by
 // where the first omitted term falls, not by a guess about fp32 eps -- see the
 // note on speki_sin_poly, where an apparently-harmless x^9 truncation turned out
 // to be the dominant error source.
@@ -302,27 +303,35 @@ static inline fp64 speki_cos_poly(fp64 r) {
     return p;
 }
 
-// Reduce x to (r, swap) with |r| <= pi/4. `swap` is nonzero when the result
-// must come from the other polynomial.
+// Reduce x to (r, swap, neg) with |r| <= pi/4.
 //
-// Returns r and writes the quadrant flags through the pointer because C has no
-// clean way to return two values cheaply.
-static inline fp64 speki_reduce_trig(fp64 x, i32* swap) {
-    i32 s = 0;
+// `is_cos` selects the sign convention for the |x| > pi/2 fold: sin(pi - x)
+// equals sin(x), but cos(pi - x) equals -cos(x). `swap` means "use the other
+// polynomial"; `neg` means "negate the result". They are separate flags
+// because the folds need different combinations of the two.
+//
+// The earlier version used one flag for both, and folded with PI_4 instead of
+// PI_2. It returned sin(1.0) = 0.977 instead of 0.841, and was off by up to
+// 1.85 across [-200, 200]. The host suite now checks every point.
+static inline fp64 speki_reduce_trig(fp64 x, i32 is_cos, i32* swap, i32* neg) {
+    i32 s = 0, n = 0;
 
     // Modulo 2pi, in two exact halves.
     fp64 k = __builtin_round(x / SPEKI_TWO_PI_HI);
     x = x - k * SPEKI_TWO_PI_HI;
     x = x - k * SPEKI_TWO_PI_LO;
-    // Now x in [-pi, pi]. Guard the boundary: rounding can land slightly past.
-    if (x >  SPEKI_PI_2) { x = 2.0 * SPEKI_PI_2 - x; s ^= 1; }
-    if (x < -SPEKI_PI_2) { x = -2.0 * SPEKI_PI_2 - x; s ^= 1; }
 
-    // Fold the remaining octant down to [-pi/4, pi/4].
-    fp64 ax = x < 0 ? -x : x;
-    if (ax > SPEKI_PI_4) { x = (x < 0 ? -SPEKI_PI_4 : SPEKI_PI_4) - x; s ^= 1; }
+    // Fold [-pi, pi] to [-pi/2, pi/2]. sin is unchanged; cos flips sign.
+    if (x >  SPEKI_PI_2) { x = 2.0 * SPEKI_PI_2 - x; if (is_cos) n ^= 1; }
+    if (x < -SPEKI_PI_2) { x = -2.0 * SPEKI_PI_2 - x; if (is_cos) n ^= 1; }
+
+    // Fold [-pi/2, pi/2] to [-pi/4, pi/4]. Both functions swap polynomial;
+    // the negative half also flips sign.
+    if (x >  SPEKI_PI_4) { x =  SPEKI_PI_2 - x; s ^= 1; }
+    if (x < -SPEKI_PI_4) { x = -SPEKI_PI_2 - x; s ^= 1; n ^= 1; }
 
     if (swap) *swap = s;
+    if (neg)  *neg  = n;
     return x;
 }
 
@@ -336,19 +345,21 @@ static inline fp64 speki_reduce_trig(fp64 x, i32* swap) {
 static inline fp64 speki_sind(fp64 x) {
     if (x != x) return x;
     fp64 ax = x < 0 ? -x : x;
-    if (ax > SPEKI_TRIG_ARG_MAX) return x - x;   // NaN
-    i32 swap = 0;
-    fp64 r = speki_reduce_trig(x, &swap);
-    return swap ? speki_cos_poly(r) : speki_sin_poly(r);
+    if (ax > SPEKI_TRIG_ARG_MAX) return SPEKI_NAN;
+    i32 swap = 0, neg = 0;
+    fp64 r = speki_reduce_trig(x, 0, &swap, &neg);
+    fp64 v = swap ? speki_cos_poly(r) : speki_sin_poly(r);
+    return neg ? -v : v;
 }
 
 static inline fp64 speki_cosd(fp64 x) {
     if (x != x) return x;
     fp64 ax = x < 0 ? -x : x;
-    if (ax > SPEKI_TRIG_ARG_MAX) return x - x;   // NaN
-    i32 swap = 0;
-    fp64 r = speki_reduce_trig(x, &swap);
-    return swap ? speki_sin_poly(r) : speki_cos_poly(r);
+    if (ax > SPEKI_TRIG_ARG_MAX) return SPEKI_NAN;
+    i32 swap = 0, neg = 0;
+    fp64 r = speki_reduce_trig(x, 1, &swap, &neg);
+    fp64 v = swap ? speki_sin_poly(r) : speki_cos_poly(r);
+    return neg ? -v : v;
 }
 
 static inline fp32 speki_sinf(fp32 x) { return (fp32)speki_sind((fp64)x); }

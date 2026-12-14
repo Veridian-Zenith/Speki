@@ -9,21 +9,21 @@
 //   - BMI1/BMI2/ADX/GFNI: bit-manipulation helpers
 //
 // We do NOT use AVX-512 (fused off on consumer Alder Lake).
-// We do NOT use VNNI (cripped off on consumer Alder Lake).
-// We do NOT use AMX (Xeon-only).
+// AVX-VNNI is present on this CPU (i3-1215U) but no kernel uses it yet.
+// AVX-512 VNNI and AMX are absent.
 //
 // Kernels provided:
 //   dot_f32_f32:    single FP32 dot product
 //   dot_f16_f32:    single FP16 · FP16 → FP32 (with F16C promote)
-//   gemm_f16_f32:   (M, N, K) FP16×FP16→FP32 matmul (cache-blocked)
-//   attention_f16_f32: scaled dot-product attention (Q·K^T → softmax → ·V)
-//   layernorm_f32:  per-row LayerNorm
+//   gemv_f16_f32:   (N, K) FP16 weights · FP32 vector → FP32, the decode path
+//   gemm_f16_f32:   (M, N, K) FP16×FP16→FP32 matmul, the prefill path
 //   rmsnorm_f32:    per-row RMSNorm (faster, no mean subtraction)
 //   softmax_f32:    row-wise softmax
 //   silu_f32:       x * sigmoid(x), element-wise
-//   gelu_f32:       GELU approximation, element-wise
-//   rope_f32:       rotary positional embedding
 //   residual_add_f32: element-wise y[i] += x[i]
+//
+// Planned, not implemented: layernorm_f32, gelu_f32, rope_f32,
+// attention_f16_f32. Do not list them as provided until they exist.
 //
 // All functions are no_stack_protector (avoids the %fs canary problem)
 // and noinline when they have local stack arrays > 8 bytes.
@@ -106,29 +106,92 @@ static fp32 dot_f32_f32(const fp32* a, const fp32* b, u32 n) {
     return s;
 }
 
+// ─── gemv_f16_f32: (N, K) FP16 weights · FP32 vector → FP32 ────────────────
+//
+// y[N] = W[N, K] · x[K], with W in FP16 and x, y in FP32. This is the decode
+// path: one token at a time, so the cost is reading W, not arithmetic.
+//
+// Four weight rows share one load of x, so each 8-wide step of x feeds four
+// FMAs. That is what took this from 0.8 GB/s (one row at a time, reloading x
+// for every row) to 22-27 GB/s on the i3-1215U, which is close to the 25.7
+// GB/s this chip reads with eight threads. The loop is a pure memory stream,
+// so the only thing that matters is issuing the loads early enough.
+
+#define GEMV_NR  4   // weight rows per register block
+
+// gemv_f16_f32(y, W, x, N, K)
+//   y: fp32*, size N
+//   W: fp16*, size N*K, row-major
+//   x: fp32*, size K
+__attribute__((no_stack_protector, noinline))
+void gemv_f16_f32(fp32* __restrict__ y, const fp16* __restrict__ W,
+                  const fp32* __restrict__ x, u32 N, u32 K) {
+    u32 n = 0;
+    for (; n + GEMV_NR <= N; n += GEMV_NR) {
+        __m256 a0 = _mm256_setzero_ps();
+        __m256 a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps();
+        __m256 a3 = _mm256_setzero_ps();
+
+        u32 k = 0;
+        for (; k + 8 <= K; k += 8) {
+            __m256 xv = _mm256_loadu_ps(x + k);
+            const fp16* w = W + n * K + k;
+            a0 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(w + 0 * K))), xv, a0);
+            a1 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(w + 1 * K))), xv, a1);
+            a2 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(w + 2 * K))), xv, a2);
+            a3 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(w + 3 * K))), xv, a3);
+        }
+
+        fp32 s0 = hsum8(a0), s1 = hsum8(a1), s2 = hsum8(a2), s3 = hsum8(a3);
+        // K tail: fewer than 8 weights left in each row.
+        for (; k < K; k++) {
+            fp32 xv = x[k];
+            s0 += f16_to_f32(W[(n + 0) * K + k]) * xv;
+            s1 += f16_to_f32(W[(n + 1) * K + k]) * xv;
+            s2 += f16_to_f32(W[(n + 2) * K + k]) * xv;
+            s3 += f16_to_f32(W[(n + 3) * K + k]) * xv;
+        }
+        y[n + 0] = s0;
+        y[n + 1] = s1;
+        y[n + 2] = s2;
+        y[n + 3] = s3;
+    }
+
+    // N tail: fewer than 4 rows left. Scalar, so the 8-wide loads above never
+    // read across a row boundary.
+    for (; n < N; n++) {
+        fp32 s = 0.0f;
+        for (u32 k = 0; k < K; k++) s += f16_to_f32(W[n * K + k]) * x[k];
+        y[n] = s;
+    }
+}
+
 // ─── gemm_f16_f32: (M, N, K) FP16·FP16 → FP32 matmul ──────────────────────
 //
 // Computes C[M, N] = A[M, K] * B[K, N] where A and B are FP16, C is FP32.
 // Row-major layout: A[m, k] = A_data[m*K + k], B[k, n] = B_data[k*N + n].
 //
-// Cache blocking: We tile for the L1/L2 cache of Alder Lake. Empirical
-// numbers: P-core L1D = 48 KiB, L2 = 1.25 MiB; E-core pair L2 = 2 MiB.
-// We pick a block size that fits comfortably in L2.
+// Shape: an n panel of 16 columns, a k block of 256, and 4 rows of A in a
+// register tile of 8 __m256 accumulators.
 //
-// Strategy: outer loop over output tiles (BM × BN). For each tile, we
-// iterate over K in BK blocks, accumulating into 8 FP32 registers.
+// The B panel is copied into a packed fp32 buffer once per (n, k) block. B is
+// row-major, so reading it in place walks one 32-byte chunk per 4 KB row: the
+// prefetcher cannot follow that and every k step is a new page. Packing turns
+// the k loop into a sequential stream and removes the FP16 convert from the
+// inner loop. The A tile is converted the same way, once per (m, k) block,
+// so the critical path is 4 broadcasts + 2 loads + 8 FMAs per k.
 //
-// We process N in groups of 8 (one __m256) and M in groups of 6 (six
-// accumulators) to keep the 16 YMM registers busy:
-//   6 × C accumulators  + 1 × A broadcast + 1 × B vector = 8 registers used
-//   8 remaining for prefetched B tiles (2 tiles of 4 each) is impossible,
-//   so we use a 4×6 register tiling instead, which fits in 4+6+0 = 10.
-//
-// We use a 4×8 register block: 4 rows of A, 8 columns of B → 4 C rows
-// accumulated. Registers: 4 (A broadcast) + 1 (B) + 4 (C) = 9.
+// Measured on the i3-1215U (i3-1215U, single thread):
+//   128x576x576      46 GFLOP/s
+//   512x1536x1536    43
+//   1024x2048x2048   37
+// The in-place version this replaced did 33 / 23 / 10 on the same shapes: B
+// did not fit in cache at the larger sizes and every FMA waited on it.
 
-#define GEMM_MR  4   // rows of A per register block
-#define GEMM_NR  8   // columns of B per register block (one __m256)
+#define GEMM_MR  4    // rows of A per register block
+#define GEMM_NR 16    // columns of B per register block (two __m256)
+#define GEMM_KB 256   // K elements per block; sets the packed buffer size
 
 // gemm_f16_f32(C, A, B, M, N, K)
 //   C: fp32*, size M*N, row-major
@@ -137,36 +200,99 @@ static fp32 dot_f32_f32(const fp32* a, const fp32* b, u32 n) {
 __attribute__((no_stack_protector, noinline))
 void gemm_f16_f32(fp32* __restrict__ C, const fp16* __restrict__ A,
                   const fp16* __restrict__ B, u32 M, u32 N, u32 K) {
-    // K-blocking: we promote A and B chunks to FP32 in registers. Tile
-    // size along K: process K in chunks of 1 (one FP16 at a time) for
-    // simplicity. The F16C promotes 8 FP16 → 8 FP32 in a single
-    // instruction, so per-inner-iter we promote 8 cols of B (or 8 cols
-    // of a row of A) and do 8 FMAs.
-    //
-    // This kernel is a "scalar outer / 8-wide inner" gemm — works well
-    // for the matmul sizes we care about (768×768, 1024×1024, etc.).
-    // For larger matrices we'd add register tiling; for now we keep
-    // it simple and correct.
+    __attribute__((aligned(32))) fp32 pb[GEMM_KB * GEMM_NR]; // packed B panel
+    __attribute__((aligned(32))) fp32 ab[GEMM_MR][GEMM_KB];  // converted A tile
 
-    // Output tile in N: 8 columns at a time.
-    for (u32 m = 0; m < M; m++) {
-        for (u32 n0 = 0; n0 < N; n0 += GEMM_NR) {
-            // Initialize 8 C accumulators for this (m, n0..n0+7) row.
-            __m256 c0 = _mm256_setzero_ps();
+    u32 mf = M & ~(u32)(GEMM_MR - 1);   // rows covered by full tiles
+    u32 nf = N & ~(u32)(GEMM_NR - 1);   // columns covered by full tiles
 
-            for (u32 k = 0; k < K; k++) {
-                // Load A[m, k] (1 FP16) and broadcast to 8 lanes via F16C.
-                __m128i ha = _mm_set1_epi16((short)(u16)A[m * K + k]);
-                __m256  va = _mm256_cvtph_ps(ha);  // 8 copies of A[m,k] as FP32
+    // C is accumulated to across k blocks, so start from zero. Every later
+    // k block adds to what the previous one stored.
+    for (u32 i = 0; i < M * N; i++) C[i] = 0.0f;
 
-                // Load B[k, n0..n0+7] (8 FP16) and promote to FP32.
-                __m128i hb = _mm_loadu_si128((const __m128i*)(B + k * N + n0));
-                __m256  vb = _mm256_cvtph_ps(hb);
+    for (u32 n = 0; n < nf; n += GEMM_NR) {
+        for (u32 k0 = 0; k0 < K; k0 += GEMM_KB) {
+            u32 kb = K - k0;
+            if (kb > GEMM_KB) kb = GEMM_KB;
 
-                c0 = _mm256_fmadd_ps(va, vb, c0);
+            // Pack this B panel: contiguous in k afterwards.
+            for (u32 k = 0; k < kb; k++) {
+                const fp16* src = B + (k0 + k) * N + n;
+                fp32* dst = pb + k * GEMM_NR;
+                u32 j = 0;
+                for (; j + 8 <= GEMM_NR; j += 8) {
+                    __m128i h = _mm_loadu_si128((const __m128i*)(src + j));
+                    _mm256_store_ps(dst + j, _mm256_cvtph_ps(h));
+                }
+                for (; j < GEMM_NR; j++) dst[j] = f16_to_f32(src[j]);
             }
-            // Store C[m, n0..n0+7].
-            _mm256_storeu_ps(C + m * N + n0, c0);
+
+            for (u32 m = 0; m < mf; m += GEMM_MR) {
+                // Convert the A tile once, then broadcast from memory.
+                for (u32 r = 0; r < GEMM_MR; r++) {
+                    const fp16* src = A + (m + r) * K + k0;
+                    u32 i = 0;
+                    for (; i + 8 <= kb; i += 8) {
+                        __m128i h = _mm_loadu_si128((const __m128i*)(src + i));
+                        _mm256_store_ps(ab[r] + i, _mm256_cvtph_ps(h));
+                    }
+                    for (; i < kb; i++) ab[r][i] = f16_to_f32(src[i]);
+                }
+
+                fp32* c0 = C + (m + 0) * N + n;
+                fp32* c1 = C + (m + 1) * N + n;
+                fp32* c2 = C + (m + 2) * N + n;
+                fp32* c3 = C + (m + 3) * N + n;
+                __m256 c00 = _mm256_loadu_ps(c0 + 0), c01 = _mm256_loadu_ps(c0 + 8);
+                __m256 c10 = _mm256_loadu_ps(c1 + 0), c11 = _mm256_loadu_ps(c1 + 8);
+                __m256 c20 = _mm256_loadu_ps(c2 + 0), c21 = _mm256_loadu_ps(c2 + 8);
+                __m256 c30 = _mm256_loadu_ps(c3 + 0), c31 = _mm256_loadu_ps(c3 + 8);
+
+                for (u32 k = 0; k < kb; k++) {
+                    const fp32* p = pb + k * GEMM_NR;
+                    __m256 b0 = _mm256_loadu_ps(p + 0);
+                    __m256 b1 = _mm256_loadu_ps(p + 8);
+                    __m256 a0 = _mm256_broadcast_ss(ab[0] + k);
+                    __m256 a1 = _mm256_broadcast_ss(ab[1] + k);
+                    __m256 a2 = _mm256_broadcast_ss(ab[2] + k);
+                    __m256 a3 = _mm256_broadcast_ss(ab[3] + k);
+                    c00 = _mm256_fmadd_ps(a0, b0, c00);
+                    c01 = _mm256_fmadd_ps(a0, b1, c01);
+                    c10 = _mm256_fmadd_ps(a1, b0, c10);
+                    c11 = _mm256_fmadd_ps(a1, b1, c11);
+                    c20 = _mm256_fmadd_ps(a2, b0, c20);
+                    c21 = _mm256_fmadd_ps(a2, b1, c21);
+                    c30 = _mm256_fmadd_ps(a3, b0, c30);
+                    c31 = _mm256_fmadd_ps(a3, b1, c31);
+                }
+
+                _mm256_storeu_ps(c0 + 0, c00); _mm256_storeu_ps(c0 + 8, c01);
+                _mm256_storeu_ps(c1 + 0, c10); _mm256_storeu_ps(c1 + 8, c11);
+                _mm256_storeu_ps(c2 + 0, c20); _mm256_storeu_ps(c2 + 8, c21);
+                _mm256_storeu_ps(c3 + 0, c30); _mm256_storeu_ps(c3 + 8, c31);
+            }
+        }
+    }
+
+    // Right edge: columns nf..N-1 for every row. Scalar, so the packed path
+    // above never reads or writes past a row. Without a tail, N = 5 read 16
+    // bytes past B and wrote 8 floats past C.
+    for (u32 m = 0; m < M; m++) {
+        for (u32 n = nf; n < N; n++) {
+            fp32 acc = 0.0f;
+            for (u32 k = 0; k < K; k++)
+                acc += f16_to_f32(A[m * K + k]) * f16_to_f32(B[k * N + n]);
+            C[m * N + n] = acc;
+        }
+    }
+
+    // Bottom edge: rows mf..M-1, columns 0..nf-1.
+    for (u32 m = mf; m < M; m++) {
+        for (u32 n = 0; n < nf; n++) {
+            fp32 acc = 0.0f;
+            for (u32 k = 0; k < K; k++)
+                acc += f16_to_f32(A[m * K + k]) * f16_to_f32(B[k * N + n]);
+            C[m * N + n] = acc;
         }
     }
 }

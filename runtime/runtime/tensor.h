@@ -95,6 +95,7 @@ typedef struct Tensor {
     u32    rank;
     DType  dtype;
     u32    mlocked;        // 1 if mlock'd; 0 otherwise
+    u32    mapped;         // 1 if data came from mmap (tensor_load), 0 if arena
 } Tensor;
 
 #define TENSOR_EMPTY ((Tensor){0})
@@ -138,6 +139,7 @@ static inline Tensor tensor_alloc(Arena* a, Shape s, DType dt) {
     t.rank     = s.n;
     t.dtype    = dt;
     t.mlocked  = 0;
+    t.mapped   = 0;
     return t;
 }
 
@@ -200,6 +202,7 @@ static inline Tensor tensor_load(const char* path, Shape s, DType dt, int rw) {
     t.rank     = s.n;
     t.dtype    = dt;
     t.mlocked  = 0;
+    t.mapped   = 1;
 
     return t;
 }
@@ -222,7 +225,9 @@ static inline i32 tensor_mlock(Tensor* t) {
 // the unmap; the arena memory is reclaimed at arena_destroy.
 static inline void tensor_munmap(Tensor* t) {
     if (!t) return;
-    if (t->data) {
+    // Only mmap'd tensors own their pages. An arena tensor points into the
+    // arena, and munmapping it would tear down the arena's mapping.
+    if (t->mapped && t->data) {
         (void)raw_munmap(t->data, t->byte_cap);
     }
     t->data = (u8*)0;
@@ -232,6 +237,7 @@ static inline void tensor_munmap(Tensor* t) {
     t->rank = 0;
     t->dtype = DT_F32;
     t->mlocked = 0;
+    t->mapped = 0;
 }
 
 // tensor_madvise_hugepage: hint that this tensor should use hugepages.
@@ -253,27 +259,29 @@ static inline i32 tensor_madvise_hugepage(Tensor* t) {
 // We don't check rank-mismatched argument counts; the caller is responsible
 // for matching t->rank. Variadic with up to SPEKI_RANK_MAX indices.
 
-// Helper: linear offset in elements from a contiguous array of indices.
+// Helper: byte offset from the start of the tensor's data.
+//
+// Rows are stride_b bytes apart, because tensor_alloc pads each row up to a
+// 32-byte boundary. The last dimension is contiguous. The earlier version
+// ignored stride_b and used element strides, so every padded row resolved to
+// the wrong address (a 4x3 fp32 tensor put row 1 at byte 12, not byte 32).
 static inline usize tensor_offset(const Tensor* t, const u32* idx) {
-    usize off = 0;
-    // For each leading dim i (except the last), accumulate.
-    usize stride = 1;
-    for (i32 i = (i32)t->rank - 1; i >= 0; i--) {
-        // Stride in ELEMENTS for dim i.
-        usize dim_stride = 1;
-        for (u32 j = (u32)(i + 1); j < t->rank; j++) {
-            dim_stride *= (usize)t->shape.d[j];
-        }
-        off += (usize)idx[i] * dim_stride;
-    }
-    (void)stride; // unused; kept for clarity
-    return off;
+    usize elem = (usize)dtype_size(t->dtype);
+    if (t->rank == 1) return (usize)idx[0] * elem;
+
+    usize rows = idx[0];
+    for (u32 i = 1; i + 1 < t->rank; i++)
+        rows = rows * (usize)t->shape.d[i] + idx[i];
+    return rows * t->stride_b + (usize)idx[t->rank - 1] * elem;
 }
 
-// tensor_ptr(t, idx0, idx1, ...): return a typed pointer to the element.
-// Defined via overload-style macro: pick the right one for the rank.
-// For ranks we haven't specialized, fall back to tensor_offset + raw_ptr.
-
-#define TENSOR_AT(T, ...) (&((T*)((T).data))[tensor_offset(&(T), ((u32[]){__VA_ARGS__}))])
+// TENSOR_AT(t, i0, i1, ...) -> void* to the element, in bytes.
+// TENSOR_AT_T(t, TYPE, i0, i1, ...) -> TYPE* to the element.
+//
+// The old macro cast `data` to `Tensor*`, so it never compiled. It now
+// returns a byte pointer and the typed wrapper does the cast.
+#define TENSOR_AT(T, ...) \
+    ((void*)((T).data + tensor_offset(&(T), ((u32[]){__VA_ARGS__}))))
+#define TENSOR_AT_T(T, TYPE, ...) ((TYPE*)TENSOR_AT(T, __VA_ARGS__))
 
 #endif // SPEKI_TENSOR_H

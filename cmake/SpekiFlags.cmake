@@ -12,6 +12,13 @@
 
 include_guard(GLOBAL)
 
+# Both speki_detect_cstd() and speki_validate_arch() call
+# check_c_source_compiles(). Including the module inside a function scopes the
+# command to that function, so a re-configure with SPEKI_CSTD already cached
+# skipped the include and failed with "Unknown CMake command". Include it once
+# here, at file scope.
+include(CheckCSourceCompiles)
+
 
 # ─── Read an environment variable into a cache variable ─────────────────────
 #
@@ -80,8 +87,6 @@ function(speki_detect_cstd)
     message(STATUS "speki: C dialect pinned to ${SPEKI_CSTD}")
     return()
   endif()
-
-  include(CheckCSourceCompiles)
 
   set(CMAKE_REQUIRED_FLAGS "-std=c2y")
   set(CMAKE_REQUIRED_QUIET ON)

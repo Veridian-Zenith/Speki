@@ -14,8 +14,8 @@
 #             This is the one to use while working on kernels.
 #   release   Release, -O3, stripped, warnings not fatal. Ships.
 #   native    -march=native for THIS machine, -O3, symbols kept.
-#   portable  x86-64-v2 baseline so the binary runs on older x86-64 hardware
-#             than Alder Lake. Slower (no AVX2/FMA/F16C) but portable.
+#   portable  haswell baseline (AVX2 + FMA + F16C). Runs on any x86-64 CPU
+#             from Haswell on. No AVX-512, no VNNI, no vendor tuning.
 #   asan      Address+UB sanitizers, host tests only, for debugging kernels.
 #             Note the sanitizer flags are applied to ALL targets via
 #             SPEKI_EXTRA_CFLAGS, so this preset is only useful with

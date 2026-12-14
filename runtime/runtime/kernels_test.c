@@ -4,6 +4,7 @@
 // Tests:
 //   dot_f32_f32     — verify sum matches scalar reference
 //   dot_f16_f32     — verify sum matches scalar reference (with F16C)
+//   gemv_f16_f32    — verify matvec matches scalar reference
 //   gemm_f16_f32    — verify matmul matches scalar reference
 //   silu_f32        — element-wise; compare to a couple of known values
 //   softmax_f32     — verify output sums to 1 and order is preserved
@@ -163,6 +164,48 @@ int kernels_test_main(void) {
         arena_destroy(&a);
     }
 
+    // ── Test gemv_f16_f32 ────────────────────────────────────────────
+    {
+        Arena a = arena_create(1 << 16);
+        // Exact 4-row tile, K a multiple of 8.
+        u32 N = 4, K = 8;
+        fp16* W = (fp16*)arena_alloc(&a, N * K * sizeof(fp16), 32);
+        fp32* x = (fp32*)arena_alloc(&a, K * sizeof(fp32), 32);
+        fp32* y = (fp32*)arena_alloc(&a, N * sizeof(fp32), 32);
+        for (u32 i = 0; i < N * K; i++) W[i] = f32_to_f16((fp32)((i % 7) + 1));
+        for (u32 i = 0; i < K; i++) x[i] = (fp32)(i + 1) * 0.25f;
+        gemv_f16_f32(y, W, x, N, K);
+
+        u32 errs = 0;
+        for (u32 n = 0; n < N; n++) {
+            fp32 ref = 0.0f;
+            for (u32 k = 0; k < K; k++)
+                ref += f16_to_f32(W[n * K + k]) * x[k];
+            if (!approx_eq(y[n], ref, 1e-2f)) errs++;
+        }
+        KCHECK("gemv_4x8", errs == 0);
+
+        // Ragged: N tail (5 % 4) and K tail (13 % 8).
+        u32 N2 = 5, K2 = 13;
+        fp16* W2 = (fp16*)arena_alloc(&a, N2 * K2 * sizeof(fp16), 32);
+        fp32* x2 = (fp32*)arena_alloc(&a, K2 * sizeof(fp32), 32);
+        fp32* y2 = (fp32*)arena_alloc(&a, N2 * sizeof(fp32), 32);
+        for (u32 i = 0; i < N2 * K2; i++) W2[i] = f32_to_f16((fp32)((i * 3) % 11) * 0.1f);
+        for (u32 i = 0; i < K2; i++) x2[i] = (fp32)((i * 5) % 9) * 0.2f;
+        gemv_f16_f32(y2, W2, x2, N2, K2);
+
+        errs = 0;
+        for (u32 n = 0; n < N2; n++) {
+            fp32 ref = 0.0f;
+            for (u32 k = 0; k < K2; k++)
+                ref += f16_to_f32(W2[n * K2 + k]) * x2[k];
+            if (!approx_eq(y2[n], ref, 1e-2f)) errs++;
+        }
+        KCHECK("gemv_5x13_tails", errs == 0);
+
+        arena_destroy(&a);
+    }
+
     // ── Test gemm_f16_f32 (small 4×4×4) ────────────────────────────────────
     {
         Arena a = arena_create(1 << 16);
@@ -228,6 +271,59 @@ int kernels_test_main(void) {
             }
             SPEKI_LOG_BUF(LOG_INFO, msg, off);
         }
+
+        // N not a multiple of 8. The vector path must not read or write past
+        // the row: ASan caught a 16-byte overread of B and an 8-float
+        // overwrite of C here before the scalar tail existed.
+        M = 3; N = 5; K = 4;
+        fp16* A3 = (fp16*)arena_alloc(&a, M * K * sizeof(fp16), 32);
+        fp16* B3 = (fp16*)arena_alloc(&a, K * N * sizeof(fp16), 32);
+        fp32* C3 = (fp32*)arena_alloc(&a, M * N * sizeof(fp32), 32);
+        fp32* R3 = (fp32*)arena_alloc(&a, M * N * sizeof(fp32), 32);
+        for (u32 i = 0; i < M * K; i++) A3[i] = f32_to_f16((fp32)(i + 1));
+        for (u32 i = 0; i < K * N; i++) B3[i] = f32_to_f16((fp32)((i % 3) + 1));
+        gemm_f16_f32(C3, A3, B3, M, N, K);
+        ref_gemm_f16_f32(R3, A3, B3, M, N, K);
+        errors = 0;
+        for (u32 i = 0; i < M * N; i++) {
+            if (!approx_eq(C3[i], R3[i], 1e-2f)) errors++;
+        }
+        KCHECK("gemm_3x5x4_tail", errors == 0);
+
+        // Full 4x16 register tile, K longer than GEMM_KB so the K blocking
+        // runs more than once. A wrong buffer bound here silently reuses the
+        // first 256 k values for every block.
+        M = 8; N = 32; K = 300;
+        fp16* A4 = (fp16*)arena_alloc(&a, M * K * sizeof(fp16), 32);
+        fp16* B4 = (fp16*)arena_alloc(&a, K * N * sizeof(fp16), 32);
+        fp32* C4 = (fp32*)arena_alloc(&a, M * N * sizeof(fp32), 32);
+        fp32* R4 = (fp32*)arena_alloc(&a, M * N * sizeof(fp32), 32);
+        for (u32 i = 0; i < M * K; i++) A4[i] = f32_to_f16((fp32)((i * 13) % 29) * 0.01f);
+        for (u32 i = 0; i < K * N; i++) B4[i] = f32_to_f16((fp32)((i * 17) % 31) * 0.01f);
+        gemm_f16_f32(C4, A4, B4, M, N, K);
+        ref_gemm_f16_f32(R4, A4, B4, M, N, K);
+        errors = 0;
+        for (u32 i = 0; i < M * N; i++) {
+            if (!approx_eq(C4[i], R4[i], 1e-2f)) errors++;
+        }
+        KCHECK("gemm_8x32x300_kblock", errors == 0);
+
+        // Ragged on all three axes at once: M tail (5 % 4), N tail (17 % 16)
+        // and K tail (300 % 256). These are the scalar edges, not the tiles.
+        M = 5; N = 17; K = 300;
+        fp16* A5 = (fp16*)arena_alloc(&a, M * K * sizeof(fp16), 32);
+        fp16* B5 = (fp16*)arena_alloc(&a, K * N * sizeof(fp16), 32);
+        fp32* C5 = (fp32*)arena_alloc(&a, M * N * sizeof(fp32), 32);
+        fp32* R5 = (fp32*)arena_alloc(&a, M * N * sizeof(fp32), 32);
+        for (u32 i = 0; i < M * K; i++) A5[i] = f32_to_f16((fp32)((i * 13) % 29) * 0.01f);
+        for (u32 i = 0; i < K * N; i++) B5[i] = f32_to_f16((fp32)((i * 17) % 31) * 0.01f);
+        gemm_f16_f32(C5, A5, B5, M, N, K);
+        ref_gemm_f16_f32(R5, A5, B5, M, N, K);
+        errors = 0;
+        for (u32 i = 0; i < M * N; i++) {
+            if (!approx_eq(C5[i], R5[i], 1e-2f)) errors++;
+        }
+        KCHECK("gemm_5x17x300_ragged", errors == 0);
 
         arena_destroy(&a);
     }

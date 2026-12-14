@@ -93,7 +93,8 @@ is trustworthy.
 | Arena allocator | Bump allocator with alignment control |
 | Tensor types | 1D/2D/3D, fp32/fp16/i8, stride and byte-cap invariants |
 | `dot_f32_f32`, `dot_f16_f32` | AVX2 + F16C, tested against scalar reference |
-| `gemm_f16_f32` | Cache-blocked, F16C promotion, tested |
+| `gemv_f16_f32` | 4 rows × 8 weights per step, decode path, tested |
+| `gemm_f16_f32` | 4×16 register tile, packed B panel, K-blocked, tested |
 | `rmsnorm_f32` | Tested |
 | `residual_add_f32` | Tested |
 | `mathf.h` exp | Hand-rolled, ~1 ulp of fp32, scalar + AVX2 |

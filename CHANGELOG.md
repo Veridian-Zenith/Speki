@@ -6,7 +6,41 @@ useful part.
 
 ## Unreleased
 
-Nothing yet.
+### Added
+
+- `gemv_f16_f32`: FP16 weights, FP32 vector, four rows per register block.
+  0.8 → 22-27 GB/s at 576² to 4096² (the chip reads 25.7 GB/s with eight
+  threads). This is the decode path, where time per token is time to read the
+  weights.
+- `tools/bench/kernels_bench.c` and the `speki_kernels_bench` target: GB/s for
+  gemv, GFLOP/s for gemm, at the SmolLM2 shapes and at 4096²/8192².
+- `tools/gpu/sycl_gemm.cpp` and `tools/gpu/build.sh`: a tiled FP32 SYCL GEMM
+  built against oneMKL and checked against it. Separated from the CMake build
+  because the main target is freestanding and must not link SYCL.
+- `docs/oneapi.md`: device, environment, working oneMKL link line and the
+  measured CPU vs iGPU numbers.
+- Tests for `gemv_f16_f32` (4×8 exact, 5×13 ragged) and for `gemm_f16_f32`
+  with K longer than the K block (8×32×300) and ragged on all three axes
+  (5×17×300).
+
+### Changed
+
+- `gemm_f16_f32` rewritten from one row × 8 columns in place to a 4×16
+  register tile with a packed B panel and a 256-element K block. B is
+  row-major, so the old loop read 32 bytes per 2 KB row: a new page every k
+  step, and no prefetch could follow it. 7 → 46 GFLOP/s at 128×576×576, 35 at
+  1024×2048×2048, single thread.
+- `mathf.h` sin/cos use the correct π/2 octant fold; `tensor_offset` uses
+  `stride_b`; `tensor_munmap` only unmaps tensors that were mapped.
+- GPU environment variables are global (`environment.d` and `set -gx`), not
+  only in one fish session.
+
+### Known limitations (added)
+
+- The custom SYCL GEMM is 0.10-0.31× oneMKL (88 GFLOP/s against 816 at
+  1024×2048×2048) and correct to 2.2e-6 against it. At 128×576×576 the CPU
+  kernel is faster than the iGPU kernel, so the GPU path does not pay off on
+  the smallest prefill shape yet.
 
 ## 2026-10-02
 

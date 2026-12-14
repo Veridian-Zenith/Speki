@@ -24,7 +24,7 @@
 #
 # The knobs you will actually want:
 #
-#   SPEKI_ARCH        -march / -mtune target.      default: alderlake
+#   SPEKI_ARCH        -march / -mtune target.      default: native
 #   SPEKI_OPT         optimization level.          default: O3
 #   SPEKI_CC          compiler binary.             default: clang
 #   SPEKI_LD          linker driver flavor.        default: lld
@@ -135,4 +135,19 @@ if(SPEKI_HOST_TESTS)
 
   include(CTest)
   add_test(NAME kernels_accuracy COMMAND speki_kernels_host)
+
+  # Throughput bench for the same kernels. Hosted for the same reason (clock
+  # and printf), and not a test: it prints numbers, it does not assert.
+  add_executable(speki_kernels_bench EXCLUDE_FROM_ALL
+    tools/bench/kernels_bench.c
+  )
+  target_include_directories(speki_kernels_bench PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+  )
+  target_compile_options(speki_kernels_bench PRIVATE
+    -O3 -Wall -Wextra -march=native
+  )
+  set_target_properties(speki_kernels_bench PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/.."
+  )
 endif()
