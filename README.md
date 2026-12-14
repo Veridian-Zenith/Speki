@@ -69,7 +69,8 @@ is trustworthy.
 - [x] Freestanding substrate: crt0, syscalls, arena, logging
 - [x] Tensor types (1D/2D/3D, fp32/fp16/i8)
 - [x] Math kernels: dot, gemm, silu, softmax, rmsnorm, exp
-- [ ] Remaining transformer pieces: `layernorm`, `gelu`, `rope`, attention
+- [x] `rope_fill_f32` / `rope_f32`: rotary position embedding
+- [ ] Remaining transformer pieces: `layernorm`, `gelu`, attention
 - [ ] Layer primitives: embedding lookup, linear, MLP block, residual
 - [ ] Weight loading (a simple format first, then GGUF/safetensors)
 - [ ] Tokenizer (BPE, byte-level)
@@ -79,8 +80,8 @@ is trustworthy.
 - [ ] Quantisation (`tools/quantize`, currently an empty directory)
 - [ ] Optional BLAS backend behind a seam in `raw_blas.h`
 
-`kernels.h` already advertises `layernorm_f32`, `gelu_f32`, `rope_f32` and
-`attention_f16_f32` in its header comment. They do not exist yet.
+`kernels.h` advertises `layernorm_f32`, `gelu_f32` and `attention_f16_f32` in
+its header comment. They do not exist yet.
 
 ## Current state
 
@@ -97,6 +98,7 @@ is trustworthy.
 | `gemm_f16_f32` | 4×16 register tile, packed B panel, K-blocked, tested |
 | `rmsnorm_f32` | Tested |
 | `residual_add_f32` | Tested |
+| `rope_f32` | Llama pairing, table built once per sequence, tested |
 | `mathf.h` exp | Hand-rolled, ~1 ulp of fp32, scalar + AVX2 |
 
 ### Known-broken or missing
@@ -113,9 +115,8 @@ of what still has to be built.
   BLAS-shaped rather than MKL-shaped: MKL is a performance choice on machines
   that have it, not a portability requirement. Note that oneAPI BLAS is still
   CPU — an iGPU would need SYCL behind the same interface, not a rewrite.
-- **Missing kernels.** `layernorm_f32`, `gelu_f32`, `rope_f32`,
-  `attention_f16_f32` and `raw_blas.h` are referenced in comments but do not
-  exist. `rope` is unusable without the exp in `mathf.h`, which now works.
+- **Missing kernels.** `layernorm_f32`, `gelu_f32` and `attention_f16_f32`
+  are referenced in comments but do not exist. `raw_blas.h` is still a stub.
 - **AVX2 is required; there is no SSE fallback.** Every kernel is hand-written
   with AVX2/FMA/F16C intrinsics, so an older `-march` does not merely run
   slower, it fails to compile:

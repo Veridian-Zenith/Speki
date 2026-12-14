@@ -83,6 +83,39 @@ static void bench_gemm(unsigned M, unsigned N, unsigned K) {
     free(A); free(B); free(C);
 }
 
+// rope: a table build per sequence plus one apply per position per head set.
+// The apply is the number that scales with prefill length; the fill happens
+// once, so it is reported separately rather than amortised into a fake total.
+static void bench_rope(unsigned heads, unsigned hd, unsigned npos) {
+    unsigned half = hd / 2;
+    fp32* cs = alloc_f((unsigned long long)npos * half);
+    fp32* sn = alloc_f((unsigned long long)npos * half);
+    fp32* x  = alloc_f((unsigned long long)heads * hd);
+
+    double best_fill = 1e9, best_apply = 1e9;
+    for (int r = 0; r < 5; r++) {
+        double t0 = now_s();
+        rope_fill_f32(cs, sn, npos, half, 10000.0f);
+        double t1 = now_s();
+        if (t1 - t0 < best_fill) best_fill = t1 - t0;
+
+        t0 = now_s();
+        for (unsigned p = 0; p < npos; p++) {
+            rope_f32(x, heads, hd, cs + (unsigned long long)p * half,
+                                     sn + (unsigned long long)p * half);
+        }
+        t1 = now_s();
+        if (t1 - t0 < best_apply) best_apply = t1 - t0;
+    }
+    sink = x[0];
+
+    printf("rope  %2u heads x %3u dim x %4u pos   fill %7.1f us   apply %7.1f us  "
+           "%5.1f ns/position\n",
+           heads, hd, npos, best_fill * 1e6, best_apply * 1e6,
+           best_apply * 1e9 / (double)npos);
+    free(cs); free(sn); free(x);
+}
+
 int main(void) {
     printf("decode path (gemv, FP16 weights, FP32 vector)\n");
     unsigned gv[][2] = {
@@ -105,6 +138,10 @@ int main(void) {
     };
     for (unsigned i = 0; i < sizeof(gm) / sizeof(gm[0]); i++)
         bench_gemm(gm[i][0], gm[i][1], gm[i][2]);
+
+    printf("\nrope (FP32, table build + per-position apply)\n");
+    bench_rope(9, 64, 576);     // SmolLM2-135M: 9 heads, head_dim 64
+    bench_rope(9, 64, 2048);
 
     return 0;
 }

@@ -501,6 +501,91 @@ int kernels_test_main(void) {
         arena_destroy(&a);
     }
 
+    // ── Test rope_fill_f32 and rope_f32 ────────────────────────────────────
+    {
+        Arena a = arena_create(1 << 20);
+        const u32 half = 32, hd = 2 * half, npos = 8, heads = 3;
+
+        fp32* cs = (fp32*)arena_alloc(&a, npos * half * sizeof(fp32), 32);
+        fp32* sn = (fp32*)arena_alloc(&a, npos * half * sizeof(fp32), 32);
+        rope_fill_f32(cs, sn, npos, half, 10000.0f);
+
+        // Position 0 must be exact. Every later position is built from it by
+        // the rotation recurrence, so drift here would be visible everywhere.
+        u32 bad = 0;
+        for (u32 i = 0; i < half; i++) {
+            if (cs[i] != 1.0f || sn[i] != 0.0f) bad++;
+        }
+        KCHECK("rope_table_pos0_exact", bad == 0);
+
+        // The lowest frequency is 1 (i = 0), so at position 1 the angle is 1
+        // rad. The literal is the point: comparing against speki_cosf would
+        // check the kernel against itself.
+        KCHECK("rope_table_cos_1rad",
+               relerr_fp32(cs[half], 0.540302306f) < 1e-7f);
+
+        // Frequencies fall with i, so at a fixed position the angle shrinks and
+        // sin falls toward 0. A table built with the wrong sign on the exponent
+        // passes a loose tolerance test but fails this one.
+        //
+        // sin is used, not cos: cos has to be non-decreasing rather than
+        // increasing, because above ~pair 20 the angle is small enough that
+        // cos(p*f) rounds to 1.0f for several consecutive pairs. That is fp32
+        // doing its job, not a kernel bug — requiring strictly increasing cos
+        // failed here for exactly that reason.
+        u32 mono = 1;
+        for (u32 i = 1; i < half; i++) {
+            if (!(sn[half + i] < sn[half + i - 1])) { mono = 0; break; }
+        }
+        KCHECK("rope_table_freqs_decrease", mono);
+        KCHECK("rope_table_cos_approaches_1", cs[2 * half - 1] > 0.9999f);
+
+        // Quarter turn: (cos, sin) = (0, 1) maps (a, b) to (-b, a), exactly.
+        // Exactness pins down the pairing (i, i + half) and the sign of the
+        // cross term; a tolerance would hide either.
+        fp32 q[16], zc[8], zs[8];
+        for (u32 i = 0; i < 16; i++) q[i] = (fp32)(i + 1);
+        for (u32 i = 0; i < 8; i++) { zc[i] = 0.0f; zs[i] = 1.0f; }
+        rope_f32(q, 1, 16, zc, zs);
+        bad = 0;
+        for (u32 i = 0; i < 8; i++) {
+            if (q[i] != -(fp32)(i + 9)) bad++;      // low half <- -old high
+            if (q[i + 8] != (fp32)(i + 1)) bad++;   // high half <- old low
+        }
+        KCHECK("rope_quarter_turn_exact", bad == 0);
+
+        // A rotation is orthogonal, so every pair keeps its length whatever
+        // the table row is. That holds by definition, so it catches a missing
+        // term or a wrong stride without needing a reference.
+        const u32 n = heads * hd;
+        fp32* x  = (fp32*)arena_alloc(&a, n * sizeof(fp32), 32);
+        fp32* x0 = (fp32*)arena_alloc(&a, n * sizeof(fp32), 32);
+        // No pair is (0, 0): a zero pair keeps its norm no matter what the
+        // kernel does, which would make this test pass on a broken kernel.
+        for (u32 i = 0; i < n; i++) x[i] = (fp32)((i * 7) % 13) * 0.125f + 0.5f;
+        for (u32 i = 0; i < n; i++) x0[i] = x[i];
+
+        rope_f32(x, heads, hd, cs + 5 * half, sn + 5 * half);
+
+        u32 norm_bad = 0, moved = 0;
+        for (u32 h = 0; h < heads; h++) {
+            const fp32* lo0 = x0 + h * hd;
+            const fp32* hi0 = lo0 + half;
+            const fp32* lo  = x + h * hd;
+            const fp32* hi  = lo + half;
+            for (u32 i = 0; i < half; i++) {
+                fp32 before = lo0[i] * lo0[i] + hi0[i] * hi0[i];
+                fp32 after  = lo[i] * lo[i] + hi[i] * hi[i];
+                if (relerr_fp32(after, before) > 1e-5f) norm_bad++;
+                if (lo[i] != lo0[i]) moved++;
+            }
+        }
+        KCHECK("rope_norm_preserved", norm_bad == 0);
+        KCHECK("rope_actually_rotates", moved > 0);
+
+        arena_destroy(&a);
+    }
+
     // ── Test F16C roundtrip (FP32 → FP16 → FP32) ──────────────────────────
     {
         // Convert a known value and check error is small (< 0.5 ULP of FP16).

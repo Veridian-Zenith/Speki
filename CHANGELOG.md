@@ -22,6 +22,18 @@ useful part.
 - Tests for `gemv_f16_f32` (4×8 exact, 5×13 ragged) and for `gemm_f16_f32`
   with K longer than the K block (8×32×300) and ragged on all three axes
   (5×17×300).
+- `rope_fill_f32` and `rope_f32`: rotary position embedding with the Llama
+  pairing `(x[i], x[i + head_dim/2])`, which is what SmolLM2 uses. The table
+  is built once per sequence; positions come from a rotation recurrence in
+  fp64 instead of one cos/sin per pair per position. Against the fp128
+  reference the table is within 6.8e-8 and a rotated pair within 1.3e-7, one
+  fp32 ulp.
+- `speki_lnd` in `mathf.h`: fp64 ln by mantissa folding plus an atanh series,
+  accurate to one fp64 ulp over the whole range including subnormals. rope
+  needs it to derive its frequency sequence; without ln there is no way to
+  get the (head_dim/2)-th root of theta except a hard-coded table.
+- The bench covers rope (table build and per-position apply separately, since
+  only the apply scales with prefill length).
 
 ### Changed
 
@@ -34,6 +46,9 @@ useful part.
   `stride_b`; `tensor_munmap` only unmaps tensors that were mapped.
 - GPU environment variables are global (`environment.d` and `set -gx`), not
   only in one fish session.
+- The build has no warnings left: the unused dot products in `kernels.h` are
+  `static inline`, and the host suite no longer sizes static arrays from a
+  `const int`, which is a static VLA and a GNU extension.
 
 ### Known limitations (added)
 

@@ -120,9 +120,71 @@ static void test_exp(void) {
 
 // ─── silu ──────────────────────────────────────────────────────────────────
 
+// ─── ln ────────────────────────────────────────────────────────────────────
+
+static void test_ln(void) {
+    printf("ln:\n");
+
+    check("ln_1_is_0", speki_lnd(1.0) == 0.0, "ln(1) = 0 exactly");
+    check("ln_0_is_neg_inf", ref_isinf(speki_lnd(0.0)), "ln(0) = -inf");
+    check("ln_negative_is_nan", ref_isnan(speki_lnd(-2.0)), "ln(-2) = NaN");
+
+    // Sweep the fp32 range end to end: below 1, where the mantissa is folded to
+    // the low half of [sqrt(1/2), sqrt(2)), and above it. The reference solves
+    // exp(y) = x by Newton, so agreement here is not agreement with the same
+    // series — the only shared fact is that ln inverts exp.
+    // The sample count is printed because a sweep that accidentally runs on an
+    // empty range reports max_rel_err = 0.0, which looks perfect. Count what
+    // was compared, not just the worst result.
+    double worst = 0.0, worst_x = 0.0;
+    int samples = 0, exact = 0;
+    for (int i = -60; i <= 60; i++) {
+        double x = (double)ref_exp((ref_fp)i * 1.5q);   // ~1e-39 .. 1e39
+        double want = ref_ln_f64(x);
+        double e = relerr(speki_lnd(x), want);
+        samples++;
+        if (speki_lnd(x) == want) exact++;
+        if (e > worst) { worst = e; worst_x = x; }
+    }
+    char d[200];
+    fmt(d, sizeof d, "max_rel_err=%.3e at x=%.6g, %d/%d bit-exact",
+        worst, worst_x, exact, samples);
+    check("ln_relative_accuracy", samples == 121 && worst < 1e-15, d);
+
+    // Reference-free known values, so the sweep above cannot be the only
+    // evidence: these digits come from outside this codebase.
+    //
+    // The tolerance is two ulp of fp64 (eps = 2.22e-16), not one. A single
+    // fp64 ulp of error is not a bug here -- ln(10000) lands one ulp low --
+    // and demanding 1e-16 made these two checks fail on a correct
+    // implementation, which is a test that lies.
+    check("ln_2", relerr(speki_lnd(2.0), 0.69314718055994531) < 5e-16, "ln(2)");
+    check("ln_10", relerr(speki_lnd(10.0), 2.302585092994046) < 5e-16, "ln(10)");
+    check("ln_10000", relerr(speki_lnd(10000.0), 9.210340371976184) < 5e-16,
+          "ln(10000), the rope base");
+
+    // Subnormal input: the exponent field is zero, so an implementation that
+    // reads it directly gets k = 0 and answers ln(mantissa) for a number near
+    // 1e-310 -- 707 off, with no NaN or inf to make it obvious.
+    double x = 1e-310;
+    fmt(d, sizeof d, "ln(1e-310)=%.17g want=%.17g",
+        speki_lnd(x), ref_ln_f64(x));
+    check("ln_subnormal", relerr(speki_lnd(x), ref_ln_f64(x)) < 1e-15, d);
+
+    // A power of two has mantissa 1, so t = 0 and the series contributes
+    // nothing; the answer is k*ln2 with one rounding.
+    fmt(d, sizeof d, "ln(1024)=%.17g", speki_lnd(1024.0));
+    check("ln_pow2_is_k_ln2",
+          relerr(speki_lnd(1024.0), 10.0 * 0.6931471805599453094) < 1e-15, d);
+}
+
+// ─── silu ──────────────────────────────────────────────────────────────────
+
 static void test_silu(void) {
     printf("silu:\n");
-    const int N = 512;
+    // enum, not `const int`: in C a const int is not a constant expression, so
+    // `static float x[N]` would be a static VLA folded as a GNU extension.
+    enum { N = 512 };
     static float x[N], y[N];
 
     for (int i = 0; i < N; i++) x[i] = -12.0f + (float)i * (24.0f / (N - 1));
@@ -198,7 +260,7 @@ static double softmax_denom(const float* x, int n) {
 
 static void test_softmax(void) {
     printf("softmax:\n");
-    const int N = 64;
+    enum { N = 64 };
     static float x[N], y[N];
 
     // The critical regression: softmax used hsum8 where it needed hmax8, so it
@@ -292,12 +354,73 @@ static void test_trig(void) {
           "sin(1e9) = NaN");
 }
 
+// ─── rope ──────────────────────────────────────────────────────────────────
+
+static void test_rope(void) {
+    printf("rope:\n");
+    enum { HALF = 32, HD = 64, NPOS = 8 };
+    static float cs[NPOS * HALF], sn[NPOS * HALF];
+    rope_fill_f32(cs, sn, NPOS, HALF, 10000.0f);
+
+    // Reference angle for (position p, pair i), built from scratch in fp128:
+    // p * theta^(-2i/head_dim), with exp, ln, cos and sin all from ref.h. The
+    // kernel builds positions by a rotation recurrence instead, so this
+    // measures what that recurrence costs rather than restating the formula.
+    double worst_c = 0.0, worst_s = 0.0;
+    int wp = 0, wi = 0;
+    for (int p = 0; p < NPOS; p++) {
+        for (int i = 0; i < HALF; i++) {
+            ref_fp ang = (ref_fp)p *
+                ref_exp(-(ref_fp)(2 * i) * ref_ln(10000.0q) / (ref_fp)HD);
+            double ec = relerr(cs[p * HALF + i], (double)ref_cos(ang));
+            double es = relerr(sn[p * HALF + i], (double)ref_sin(ang));
+            if (ec > worst_c) { worst_c = ec; wp = p; wi = i; }
+            if (es > worst_s) worst_s = es;
+        }
+    }
+    char d[200];
+    fmt(d, sizeof d, "cos %.2e  sin %.2e  (worst cos at pos %d pair %d)",
+        worst_c, worst_s, wp, wi);
+    check("rope_table_matches_reference",
+          worst_c < 1e-6 && worst_s < 1e-6, d);
+
+    // The rotation itself against fp128. The inputs are exact powers of two,
+    // so the error reported is the kernel's, not the test data's.
+    float x[HD], y[HD];
+    for (int i = 0; i < HALF; i++) {
+        x[i]        =  (float)(i + 1) * 0.125f;
+        x[HALF + i] = -(float)(i + 1) * 0.25f;
+    }
+    memcpy(y, x, sizeof x);
+    enum { POS = 3 };
+    rope_f32(y, 1, HD, cs + POS * HALF, sn + POS * HALF);
+
+    double worst = 0.0;
+    int wj = 0;
+    for (int i = 0; i < HALF; i++) {
+        ref_fp ang = (ref_fp)POS *
+            ref_exp(-(ref_fp)(2 * i) * ref_ln(10000.0q) / (ref_fp)HD);
+        ref_fp a = (ref_fp)x[i], b = (ref_fp)x[HALF + i];
+        ref_fp c = ref_cos(ang), s = ref_sin(ang);
+        double wlo = (double)(a * c - b * s);
+        double whi = (double)(a * s + b * c);
+        double e = relerr(y[i], wlo);
+        if (e > worst) { worst = e; wj = i; }
+        e = relerr(y[HALF + i], whi);
+        if (e > worst) { worst = e; wj = HALF + i; }
+    }
+    fmt(d, sizeof d, "max_rel_err=%.3e at index %d", worst, wj);
+    check("rope_rotation_matches_reference", worst < 2e-6, d);
+}
+
 int main(void) {
     printf("speki kernel accuracy (reference = independent fp128 Taylor)\n\n");
     test_exp();
     test_silu();
     test_softmax();
     test_trig();
+    test_ln();
+    test_rope();
     printf("\n%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

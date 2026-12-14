@@ -114,6 +114,40 @@ static double ref_exp_f64(double x) {
     return (double)ref_exp((ref_fp)x);
 }
 
+// ref_ln — natural log, by Newton's method on the reference's own exp.
+//
+// Deliberately NOT a log series: mathf.h's ln folds the mantissa and sums
+// 2*atanh(t). Solving exp(y) - x = 0 instead shares no series coefficients
+// with it at all — only the definition of ln as the inverse of exp, and a
+// reference that does not share a method is the whole point of this file.
+//
+// The start value is the textbook coarse estimate: scale x to [0.5, 2), then
+// y0 = k*ln2 + (m - 1). Newton doubles the digits per step from there.
+static ref_fp ref_ln(ref_fp x) {
+    if (x != x) return x;
+    if (x <= 0.0q) return 0.0q / 0.0q;   // caller keeps x > 0
+
+    // Keep the original: Newton below solves on the scaled mantissa only, and
+    // the k*ln2 term is added back at the end. Folding the term into the start
+    // value and then iterating on the mantissa was the first version of this
+    // function, and it returned ln(mantissa) -- about 0.02 for 6.7e35, whose
+    // true ln is 82.
+    ref_fp m = x;
+    long k = 0;
+    while (m > 2.0q) { m *= 0.5q; k++; }
+    while (m < 0.5q) { m *= 2.0q; k--; }
+
+    ref_fp y = m - 1.0q;                 // ln(1+u) ~ u, |u| <= 1
+    for (int i = 0; i < 200; i++) {
+        ref_fp step = m * ref_exp(-y) - 1.0q;
+        y += step;
+        if (step == 0.0q) break;
+    }
+    return (ref_fp)k * ref_ln2() + y;
+}
+
+static double ref_ln_f64(double x) { return (double)ref_ln((ref_fp)x); }
+
 // ─── sin / cos ─────────────────────────────────────────────────────────────
 //
 // Same rule as exp: the reference must not share a method with the code under

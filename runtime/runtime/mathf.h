@@ -174,6 +174,71 @@ static inline __m256 speki_exp8_ps(__m256 x) {
     return _mm256_insertf128_ps(_mm256_castps128_ps256(nlo), nhi, 1);
 }
 
+// ─── ln ────────────────────────────────────────────────────────────────────
+//
+// Added for rope (rotary position embedding). The frequency of pair i is
+// theta^(-2i/head_dim); in log space that is a geometric sequence, so one
+// ln(theta) plus head_dim/2 exps builds the whole table. There is no way to
+// get the (head_dim/2)-th root of theta without it, short of hard-coding a
+// frequency table, which stops matching the moment a model changes theta.
+//
+// Same shape as exp: reduce exactly, evaluate in fp64, round once at the end.
+// x = m * 2^k with m in [sqrt(1/2), sqrt(2)), then
+//
+//   ln(x) = k*ln2 + 2*atanh(t),   t = (m - 1)/(m + 1),   |t| <= 0.1716
+//
+// and atanh(t) = t + t^3/3 + t^5/5 + ... . t^2 <= 0.0294 here, so the terms
+// shrink by ~34x each step and t^23/23 is below fp64 eps: odd terms to t^21
+// are enough. What is left is the rounding of k*ln2, about 1e-16 relative for
+// any |k| an fp64 can produce.
+
+static inline fp64 speki_lnd(fp64 x) {
+    if (x != x) return x;                       // NaN in, NaN out
+    if (x < 0.0) return SPEKI_NAN;              // ln of a negative is undefined
+    if (x == 0.0) return -SPEKI_INF;
+    if (x == SPEKI_INF) return SPEKI_INF;       // +inf promotes to fp64
+
+    union { fp64 d; u64 u; } v;
+    v.d = x;
+
+    i32 k = 0;
+    i32 e = (i32)((v.u >> 52) & 0x7FF);
+    if (e == 0) {
+        // Subnormal: the exponent field is zero, so there is no k to read.
+        // Scale into the normal range first and subtract the scale back.
+        x *= 18014398509481984.0;               // 2^54
+        k = -54;
+        v.d = x;
+        e = (i32)((v.u >> 52) & 0x7FF);
+    }
+    k += e - 1023;
+
+    // Keep the mantissa, force the exponent to 0, so m is in [1, 2).
+    v.u = (v.u & 0x000FFFFFFFFFFFFFull) | 0x3FF0000000000000ull;
+    fp64 m = v.d;
+
+    // Fold to [sqrt(1/2), sqrt(2)) so |t| <= 0.1716 rather than 1/3.
+    if (m > 1.4142135623730951) { m *= 0.5; k += 1; }
+
+    fp64 t  = (m - 1.0) / (m + 1.0);
+    fp64 t2 = t * t;
+    fp64 p  = 1.0 / 21.0;
+    p = p * t2 + 1.0 / 19.0;
+    p = p * t2 + 1.0 / 17.0;
+    p = p * t2 + 1.0 / 15.0;
+    p = p * t2 + 1.0 / 13.0;
+    p = p * t2 + 1.0 / 11.0;
+    p = p * t2 + 1.0 / 9.0;
+    p = p * t2 + 1.0 / 7.0;
+    p = p * t2 + 1.0 / 5.0;
+    p = p * t2 + 1.0 / 3.0;
+    p = p * t2 + 1.0;                          // 1/1
+
+    return (fp64)k * SPEKI_LN2 + 2.0 * t * p;
+}
+
+static inline fp32 speki_lnf(fp32 x) { return (fp32)speki_lnd((fp64)x); }
+
 // ─── sin / cos ─────────────────────────────────────────────────────────────
 //
 // Needed by rope (rotary position embedding) and, later, by nothing else —

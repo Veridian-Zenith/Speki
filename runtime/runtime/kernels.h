@@ -21,9 +21,14 @@
 //   softmax_f32:    row-wise softmax
 //   silu_f32:       x * sigmoid(x), element-wise
 //   residual_add_f32: element-wise y[i] += x[i]
+//   rope_fill_f32:  cos/sin table for rotary position embedding, once
+//   rope_f32:       apply one table row to every head, the per-token work
 //
-// Planned, not implemented: layernorm_f32, gelu_f32, rope_f32,
-// attention_f16_f32. Do not list them as provided until they exist.
+// Planned, not implemented: layernorm_f32, gelu_f32, attention_f16_f32.
+// Do not list them as provided until they exist.
+//
+// `static inline` on the dot products is load-bearing for the host suite:
+// a plain `static` that a test TU does not call warns under -Wunused-function.
 //
 // All functions are no_stack_protector (avoids the %fs canary problem)
 // and noinline when they have local stack arrays > 8 bytes.
@@ -72,7 +77,7 @@ static inline fp32 hmax8(__m256 v) {
 // The inner loop reads 8 FP16 values at a time, promotes via F16C, and
 // multiplies with the FP32 accumulator vector.
 __attribute__((no_stack_protector))
-static fp32 dot_f16_f32(const fp16* a, const fp16* b, u32 n) {
+static inline fp32 dot_f16_f32(const fp16* a, const fp16* b, u32 n) {
     __m256 acc = _mm256_setzero_ps();
     u32 i = 0;
     // Process 8 at a time via F16C promotion.
@@ -93,7 +98,7 @@ static fp32 dot_f16_f32(const fp16* a, const fp16* b, u32 n) {
 
 // ─── dot_f32_f32: scalar FP32 dot product → FP32 ──────────────────────────
 __attribute__((no_stack_protector))
-static fp32 dot_f32_f32(const fp32* a, const fp32* b, u32 n) {
+static inline fp32 dot_f32_f32(const fp32* a, const fp32* b, u32 n) {
     __m256 acc = _mm256_setzero_ps();
     u32 i = 0;
     for (; i + 8 <= n; i += 8) {
@@ -463,6 +468,114 @@ void residual_add_f32(fp32* y, const fp32* x, u32 n) {
         _mm256_storeu_ps(y + i, _mm256_add_ps(yv, xv));
     }
     for (; i < n; i++) y[i] += x[i];
+}
+
+// ─── rope_fill_f32: cos/sin table for rotary position embedding ────────────
+//
+// Llama-family rope, which is what SmolLM2 uses: rotate the pair
+//
+//   (x[i], x[i + head_dim/2])
+//
+// by the angle  position * theta^(-2i/head_dim), for i < head_dim/2. The other
+// common convention (GPT-J) interleaves neighbouring elements instead; this
+// kernel does the Llama pairing, so a mismatch against the model's weights
+// shows up as wrong attention, not as a small error.
+//
+// The table is built once per sequence, not per layer: the angles depend only
+// on the position, never on a weight. Layout is [position][i], so one
+// position's half-line of cosines is contiguous.
+//
+// TWO WAYS TO GET THE ANGLES, AND WHY THIS ONE
+// The angles are  p * theta^(-i*ln(theta)/half). Evaluating exp per pair per
+// position costs n_pos*half exps plus n_pos*half*2 trig calls: at 576
+// positions and half = 32 that is 37k scalar cos/sin, milliseconds of work for
+// a 135M model whose whole prefill is tens of milliseconds.
+//
+// Instead the frequencies are one exp each (they are a geometric sequence in
+// log space, so a single ln(theta) covers the table), and the positions are a
+// rotation recurrence: rotating by i*f once, then twice, then three times is
+// the same as rotating by i*f*p, and each step is 4 fp64 mults. Position 0 is
+// scored exactly (1, 0), so the table starts exact.
+//
+// The cost is accumulated rounding, one fp64 ulp per step, so ~1e-13 at 576
+// positions and ~1e-11 at 100k. That is four orders of magnitude below fp32
+// eps, which is where the table is stored. tests/host/kernels_accuracy.c
+// measures the real drift against an fp128 reference rather than trusting
+// this estimate.
+
+// rope_fill_f32(cos, sin, n_pos, half, theta)
+//   cos, sin: fp32*, n_pos*half each, filled as [position][pair]
+//   half:     head_dim / 2
+//   theta:    rope base, 10000 for SmolLM2
+__attribute__((no_stack_protector, noinline))
+void rope_fill_f32(fp32* __restrict__ cos, fp32* __restrict__ sin,
+                   u32 n_pos, u32 half, fp32 theta) {
+    if (half == 0 || n_pos == 0) return;
+
+    // exp(i * -ln(theta)/half) is theta^(-i/half); head_dim = 2*half, so this
+    // is theta^(-2i/head_dim) as rope defines it.
+    const fp64 step = -speki_lnd((fp64)theta) / (fp64)half;
+
+    for (u32 i = 0; i < half; i++) {
+        fp64 f  = speki_expd(step * (fp64)i);   // this pair's frequency
+        fp64 cf = speki_cosd(f);
+        fp64 sf = speki_sind(f);
+
+        fp64 c = 1.0, s = 0.0;                  // position 0, exact by design
+        fp32* cp = cos + i;
+        fp32* sp = sin + i;
+        for (u32 p = 0; p < n_pos; p++) {
+            *cp = (fp32)c;
+            *sp = (fp32)s;
+            cp += half;
+            sp += half;
+
+            fp64 nc = c * cf - s * sf;          // rotate by one more step
+            fp64 ns = s * cf + c * sf;
+            c = nc;
+            s = ns;
+        }
+    }
+}
+
+// ─── rope_f32: apply one table row to every head ──────────────────────────
+//
+// x is [n_heads][head_dim], contiguous, as a projection produces it. For a
+// whole sequence, call this once per position with cos/sin pointing at that
+// position's row.
+//
+// Two 8-lane chains per step (low half and high half), so the FMA units are
+// busy while the second load waits: 2 loads, 2 loads of table, 4 multiplies
+// and 2 FMAs per 8 pairs.
+//
+// head_dim must be even; an odd head_dim leaves the last element untouched,
+// which is a caller bug rather than something to paper over here.
+__attribute__((no_stack_protector, noinline))
+void rope_f32(fp32* __restrict__ x, u32 n_heads, u32 head_dim,
+              const fp32* __restrict__ cos, const fp32* __restrict__ sin) {
+    const u32 half = head_dim >> 1;
+
+    for (u32 h = 0; h < n_heads; h++) {
+        fp32* lo = x + (u64)h * head_dim;
+        fp32* hi = lo + half;
+
+        u32 i = 0;
+        for (; i + 8 <= half; i += 8) {
+            __m256 a = _mm256_loadu_ps(lo + i);
+            __m256 b = _mm256_loadu_ps(hi + i);
+            __m256 c = _mm256_loadu_ps(cos + i);
+            __m256 s = _mm256_loadu_ps(sin + i);
+            __m256 o0 = _mm256_fmsub_ps(a, c, _mm256_mul_ps(b, s));  // a*c - b*s
+            __m256 o1 = _mm256_fmadd_ps(a, s, _mm256_mul_ps(b, c));  // a*s + b*c
+            _mm256_storeu_ps(lo + i, o0);
+            _mm256_storeu_ps(hi + i, o1);
+        }
+        for (; i < half; i++) {
+            fp32 a = lo[i], b = hi[i];
+            lo[i] = a * cos[i] - b * sin[i];
+            hi[i] = a * sin[i] + b * cos[i];
+        }
+    }
 }
 
 #endif // SPEKI_KERNELS_H
