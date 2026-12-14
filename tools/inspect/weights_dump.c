@@ -35,11 +35,35 @@ int main(int argc, char** argv) {
            c->hidden, c->n_heads, c->head_dim, c->n_kv_heads);
     printf("intermediate  %u\n", c->intermediate);
     printf("vocab         %u\n", c->vocab);
-    printf("rope          theta %.1f, max positions %u\n",
-           (double)c->rope_theta, c->n_pos_max);
-    printf("rms eps       %.3g\n", (double)c->rms_eps);
-    printf("embeddings    %s\n",
-           (c->flags & SPEKI_W_FLAG_TIED) ? "tied to lm_head" : "separate lm_head");
+    printf("max positions %u\n", c->n_pos_max);
+    printf("norm eps      %.3g\n", (double)c->rms_eps);
+
+    switch (c->pos_kind) {
+        case SPEKI_W_POS_ROPE:
+            printf("positions     rope, theta %.1f\n", (double)c->rope_theta);
+            break;
+        case SPEKI_W_POS_ALIBI:
+            printf("positions     ALiBi (distance bias, no table)\n");
+            break;
+        case SPEKI_W_POS_LEARNED:
+            printf("positions     learned absolute table\n");
+            break;
+        default:
+            printf("positions     none (causal mask only)\n");
+            break;
+    }
+
+    printf("attention     %s\n",
+           (c->flags & SPEKI_W_FLAG_BI) ? "bidirectional (encoder)" : "causal");
+    // An encoder has no output projection, so the tied flag says nothing about
+    // it. Printing "separate lm_head" there would suggest a matrix that does
+    // not exist.
+    if (c->flags & SPEKI_W_FLAG_BI)
+        printf("embeddings    no output projection (encoder)\n");
+    else
+        printf("embeddings    %s\n", (c->flags & SPEKI_W_FLAG_TIED)
+                                      ? "tied to lm_head"
+                                      : "separate lm_head");
 
     printf("\n%-50s %-4s %10s  shape\n", "name", "type", "elements");
     unsigned long long total = 0, payload = 0;

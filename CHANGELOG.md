@@ -62,6 +62,24 @@ useful part.
 
 ### Changed
 
+- **The target is an encoder, not a chat model.** One pass over a fixed-length
+  input, then a pooled vector: no KV cache, no sampling, no tokenizer in the
+  runtime. `docs/model.md` is rewritten around that. The decoder design
+  (24 layers, ALiBi, ReLU²) is no longer the target; its kernels stay because
+  they are tested.
+- `layernorm_f32`: mean, variance, gamma and beta, eps inside the square root
+  as BERT defines it. The encoder path needs it; RMSNorm was the decoder's.
+- `pos_kind` gains 3 = learned absolute positions, and a flags bit for
+  bidirectional attention. Between them, a BERT-family file or a causal
+  decoder file both parse and both describe how to run themselves.
+- The converter maps BERT configs: `layer_norm_eps` fills the norm epsilon,
+  `position_embedding_type: absolute` becomes learned positions, and
+  `model_type: bert` sets the bidirectional flag. Integer tensors in a
+  checkpoint (BERT stores `embeddings.position_ids` as int64) are skipped and
+  named, not silently dropped.
+- Second real conversion: all-MiniLM-L6-v2, 103 tensors, 22.7M params, 43.3 MiB
+  in FP16. The reader reports 6 layers, hidden 384, 12 heads x 32, learned
+  positions, bidirectional attention, eps 1e-12.
 - The target architecture is decided and written down in `docs/model.md`:
   24 layers, hidden 768, 12 heads of 64, plain multi-head attention, squared
   ReLU MLP, ALiBi, 8192-token vocab, tied embeddings, 138M parameters. The

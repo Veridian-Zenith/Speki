@@ -523,6 +523,58 @@ int kernels_test_main(void) {
         arena_destroy(&a);
     }
 
+    // ── Test layernorm_f32 ─────────────────────────────────────────────────
+    {
+        Arena a = arena_create(1 << 16);
+        const u32 n = 37;              // 32 vector lanes + a 5-element tail
+        fp32* x     = (fp32*)arena_alloc(&a, n * sizeof(fp32), 32);
+        fp32* g     = (fp32*)arena_alloc(&a, n * sizeof(fp32), 32);
+        fp32* b     = (fp32*)arena_alloc(&a, n * sizeof(fp32), 32);
+        fp32* xref  = (fp32*)arena_alloc(&a, n * sizeof(fp32), 32);
+
+        for (u32 i = 0; i < n; i++) {
+            x[i]    = (fp32)(i * 7 % 17) * 0.25f - 2.0f;
+            g[i]    = 0.5f + (fp32)(i % 5) * 0.1f;
+            b[i]    = (fp32)(i % 3) * 0.2f - 0.2f;
+            xref[i] = x[i];
+        }
+
+        layernorm_f32(x, g, b, n, 1e-5f);
+
+        // Scalar reference, same formula, different order of operations and no
+        // SIMD, so a lane or tail mistake cannot hide behind matching code.
+        fp32 mean = 0.0f;
+        for (u32 i = 0; i < n; i++) mean += xref[i];
+        mean /= (fp32)n;
+        fp32 var = 0.0f;
+        for (u32 i = 0; i < n; i++) { fp32 d = xref[i] - mean; var += d * d; }
+        var /= (fp32)n;
+        fp32 rstd = 1.0f / sqrtf_approx(var + 1e-5f);
+
+        u32 errs = 0;
+        for (u32 i = 0; i < n; i++) {
+            fp32 want = (xref[i] - mean) * rstd * g[i] + b[i];
+            if (!approx_eq(x[i], want, 1e-4f)) errs++;
+        }
+        KCHECK("layernorm_f32", errs == 0);
+
+        // With gamma = 1 and beta = 0 the output has mean 0 and variance 1.
+        // That is the definition, and it catches a missing mean subtraction
+        // that a symbolic comparison against a copy of the same code would not.
+        for (u32 i = 0; i < n; i++) x[i] = (fp32)i * 0.1f - 1.8f;
+        layernorm_f32(x, (const fp32*)0, (const fp32*)0, n, 1e-5f);
+        fp32 m2 = 0.0f;
+        for (u32 i = 0; i < n; i++) m2 += x[i];
+        m2 /= (fp32)n;
+        fp32 v2 = 0.0f;
+        for (u32 i = 0; i < n; i++) { fp32 d = x[i] - m2; v2 += d * d; }
+        v2 /= (fp32)n;
+        KCHECK("layernorm_zero_mean", approx_eq(m2, 0.0f, 1e-4f));
+        KCHECK("layernorm_unit_var", approx_eq(v2, 1.0f, 1e-3f));
+
+        arena_destroy(&a);
+    }
+
     // ── Test relu_sq_f32 ───────────────────────────────────────────────────
     {
         Arena a = arena_create(1 << 16);

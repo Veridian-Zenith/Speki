@@ -18,6 +18,7 @@
 //   gemv_f16_f32:   (N, K) FP16 weights · FP32 vector → FP32, the decode path
 //   gemm_f16_f32:   (M, N, K) FP16×FP16→FP32 matmul, the prefill path
 //   rmsnorm_f32:    per-row RMSNorm (faster, no mean subtraction)
+//   layernorm_f32:  per-row LayerNorm mean/var, gamma + beta (encoder path)
 //   softmax_f32:    row-wise softmax
 //   silu_f32:       x * sigmoid(x), element-wise
 //   residual_add_f32: element-wise y[i] += x[i]
@@ -459,6 +460,73 @@ void rmsnorm_f32(fp32* x, const fp32* gamma, u32 n, fp32 eps) {
             _mm256_storeu_ps(x + i, _mm256_mul_ps(v, vrms));
         }
         for (; i < n; i++) x[i] *= rms;
+    }
+}
+
+// ─── layernorm_f32: per-row LayerNorm ──────────────────────────────────────
+//
+// Encoder models use LayerNorm, not RMSNorm: BERT and its descendants subtract
+// the mean as well as dividing by the spread, and they scale AND shift with a
+// learned gamma and beta.
+//
+//   mean = sum(x)/n
+//   var  = sum((x-mean)^2)/n
+//   y    = (x - mean) / sqrt(var + eps) * gamma + beta
+//
+// eps goes INSIDE the square root and is added to the variance, not to the
+// standard deviation. BERT configs use 1e-12, which is below fp32 eps for most
+// inputs: at that size the term only matters when the variance is exactly zero.
+//
+// Three passes over the row, which is what the definition needs: the mean
+// before the variance, and both before the output. For 384-768 elements the
+// row is in L1 and the passes are cheap next to the matmuls around them.
+__attribute__((no_stack_protector, noinline))
+void layernorm_f32(fp32* x, const fp32* gamma, const fp32* beta,
+                   u32 n, fp32 eps) {
+    if (n == 0) return;
+
+    __m256 acc = _mm256_setzero_ps();
+    u32 i = 0;
+    for (; i + 8 <= n; i += 8) acc = _mm256_add_ps(acc, _mm256_loadu_ps(x + i));
+    fp32 sum = hsum8(acc);
+    for (; i < n; i++) sum += x[i];
+    const fp32 mean = sum / (fp32)n;
+
+    const __m256 vmean = _mm256_set1_ps(mean);
+    __m256 vacc = _mm256_setzero_ps();
+    i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 d = _mm256_sub_ps(_mm256_loadu_ps(x + i), vmean);
+        vacc = _mm256_fmadd_ps(d, d, vacc);
+    }
+    fp32 var = hsum8(vacc);
+    for (; i < n; i++) { fp32 d = x[i] - mean; var += d * d; }
+    var /= (fp32)n;
+
+    const fp32 rstd = 1.0f / sqrtf_approx(var + eps);
+    const __m256 vr = _mm256_set1_ps(rstd);
+
+    i = 0;
+    if (gamma && beta) {
+        for (; i + 8 <= n; i += 8) {
+            __m256 v = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(x + i), vmean), vr);
+            v = _mm256_fmadd_ps(v, _mm256_loadu_ps(gamma + i),
+                                _mm256_loadu_ps(beta + i));
+            _mm256_storeu_ps(x + i, v);
+        }
+        for (; i < n; i++) x[i] = (x[i] - mean) * rstd * gamma[i] + beta[i];
+    } else if (gamma) {
+        for (; i + 8 <= n; i += 8) {
+            __m256 v = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(x + i), vmean), vr);
+            _mm256_storeu_ps(x + i, _mm256_mul_ps(v, _mm256_loadu_ps(gamma + i)));
+        }
+        for (; i < n; i++) x[i] = (x[i] - mean) * rstd * gamma[i];
+    } else {
+        for (; i + 8 <= n; i += 8) {
+            __m256 v = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(x + i), vmean), vr);
+            _mm256_storeu_ps(x + i, v);
+        }
+        for (; i < n; i++) x[i] = (x[i] - mean) * rstd;
     }
 }
 

@@ -35,8 +35,14 @@ MAX_DIMS = 4
 ALIGN = 32
 DT_F32, DT_F16 = 0, 1
 FLAG_TIED = 1
-POS_ROPE, POS_ALIBI, POS_NOPE = 0, 1, 2
-POS_KINDS = {"rope": POS_ROPE, "alibi": POS_ALIBI, "nope": POS_NOPE}
+FLAG_BI = 2      # bidirectional attention: encoder, no causal mask
+POS_ROPE, POS_ALIBI, POS_NOPE, POS_LEARNED = 0, 1, 2, 3
+POS_KINDS = {"rope": POS_ROPE, "alibi": POS_ALIBI, "nope": POS_NOPE,
+             "learned": POS_LEARNED, "absolute": POS_LEARNED}
+
+# Model families whose attention sees every key. These are the encoders the
+# runtime can run without a KV cache or a causal mask.
+ENCODER_TYPES = {"bert", "distilbert", "roberta", "electra", "deberta"}
 
 
 CONFIG_KEYS = ("n_layers", "hidden", "n_heads", "n_kv_heads", "head_dim",
@@ -65,6 +71,32 @@ def load_config(path):
     if not isinstance(theta, (int, float)):
         theta = 10000.0
 
+    model_type = str(c.get("model_type", "")).lower()
+    is_encoder = model_type in ENCODER_TYPES
+
+    flags = 0
+    if c.get("tie_word_embeddings"):
+        flags |= FLAG_TIED
+    if is_encoder:
+        flags |= FLAG_BI
+
+    # Position scheme. An explicit "position" key wins; otherwise BERT-family
+    # configs say position_embedding_type: absolute, which is a learned table
+    # in the weights, not a formula.
+    pos_name = str(c.get("position", "")).lower()
+    if not pos_name:
+        pet = str(c.get("position_embedding_type", "")).lower()
+        if pet in ("relative_key", "relative_key_query"):
+            raise SystemExit(f"{path}: relative position embeddings are not "
+                             f"supported")
+        pos_name = "learned" if (pet == "absolute" or is_encoder) else "rope"
+    if pos_name not in POS_KINDS:
+        raise SystemExit(f"{path}: unknown position scheme {pos_name!r}")
+
+    # BERT uses layer_norm_eps; the Llama family uses rms_norm_eps. Same slot
+    # in the runtime: the epsilon inside the norm.
+    eps = c.get("rms_norm_eps", c.get("layer_norm_eps", 1e-5))
+
     cfg = {
         "n_layers": int(c.get("num_hidden_layers") or c.get("n_layer")),
         "hidden": hidden,
@@ -73,12 +105,11 @@ def load_config(path):
         "head_dim": head_dim,
         "intermediate": int(c.get("intermediate_size") or c.get("n_inner")),
         "vocab": int(c.get("vocab_size")),
-        "flags": FLAG_TIED if c.get("tie_word_embeddings") else 0,
+        "flags": flags,
         "rope_theta": float(theta),
-        "rms_eps": float(c.get("rms_norm_eps", 1e-5)),
+        "rms_eps": float(eps),
         "n_pos_max": int(c.get("max_position_embeddings", 2048)),
-        "pos_kind": POS_KINDS.get(str(c.get("position", "rope")).lower(),
-                                  POS_ROPE),
+        "pos_kind": POS_KINDS[pos_name],
     }
 
     if cfg["pos_kind"] == POS_ROPE and not cfg["rope_theta"] > 0:
@@ -188,9 +219,22 @@ def convert(src, dst, force_f32=False, config_path=None):
     items = []
     off = 0
     params = 0
+    skipped = []
     for name in names:
         if len(name.encode()) > NAME_BYTES - 1:
             raise SystemExit(f"name too long for {NAME_BYTES} bytes: {name!r}")
+
+        # Integer tensors are not weights. BERT checkpoints carry
+        # embeddings.position_ids as an int64 buffer, which the model never
+        # reads and the runtime has no dtype for. Skip it, but say so: a
+        # silently dropped float tensor would be a different kind of bug.
+        sdtype = hdr[name]["dtype"]
+        if sdtype not in ("F32", "F16", "BF16"):
+            if sdtype in ("I64", "I32", "I16", "I8", "U8", "BOOL"):
+                skipped.append(f"{name} ({sdtype})")
+                continue
+            raise SystemExit(f"{name}: unsupported dtype {sdtype}")
+
         dtype, shape, a = _view(src, data_start, hdr[name])
         if len(shape) > MAX_DIMS:
             raise SystemExit(f"{name}: rank {len(shape)} > {MAX_DIMS}")
@@ -231,6 +275,10 @@ def convert(src, dst, force_f32=False, config_path=None):
             f.write(raw)
             f.write(b"\0" * pad)
             written += len(raw) + pad
+
+    if skipped:
+        print(f"skipped {len(skipped)} integer tensor(s), not weights: "
+              f"{', '.join(skipped)}")
 
     return len(items), params, written
 

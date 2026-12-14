@@ -78,11 +78,11 @@ The converter needs numpy and a `config.json` next to the checkpoint. The
 runtime needs neither. Model files belong in `build/` (ignored by git) and are
 not committed.
 
-SmolLM2-135M is the test bed while the custom model is being built. It is not
-the target, and no code path assumes it: the config in the file says which
-position scheme to use, so a rope file and an ALiBi file run through the same
-runtime. [docs/model.md](docs/model.md) has the target shape and the numbers
-behind it.
+The target is an encoder, not a chat model: one pass over a fixed-length
+input, then a pooled vector. all-MiniLM-L6-v2 is what runs now, and SmolLM2-135M
+stays as a rope test bed. No code path assumes either: the config in the file
+says whether attention is causal, and whether positions are rope, ALiBi or a
+learned table. [docs/model.md](docs/model.md) has the shape and the numbers.
 
 ## Roadmap
 
@@ -94,7 +94,9 @@ is trustworthy.
 - [x] Math kernels: dot, gemm, silu, softmax, rmsnorm, exp
 - [x] `rope_fill_f32` / `rope_f32`: rotary position embedding
 - [x] Position encoding: rope (test bed) and ALiBi (target model)
-- [ ] Attention kernel: QK^T, bias, mask, softmax, weighted sum
+- [ ] `gelu_f32`, exact (needs erf)
+- [ ] Attention kernel: QK^T, mask, softmax, weighted sum, bidirectional
+- [ ] Encoder forward pass: embeddings, LayerNorm, attention, MLP, mean pool
 - [ ] Remaining transformer pieces: `layernorm`, `gelu` (neither is used by the target model)
 - [ ] Layer primitives: embedding lookup, linear, MLP block, residual
 - [x] Weight loading: flat FP16 file, converted from safetensors
@@ -122,6 +124,7 @@ its header comment. They do not exist yet.
 | `gemv_f16_f32` | 4 rows × 8 weights per step, decode path, tested |
 | `gemm_f16_f32` | 4×16 register tile, packed B panel, K-blocked, tested |
 | `rmsnorm_f32` | Tested |
+| `layernorm_f32` | Encoder path, mean/variance, gamma + beta, tested |
 | `residual_add_f32` | Tested |
 | `mul_f32` | Element-wise multiply, tested |
 | `relu_sq_f32` | `max(x,0)^2` MLP activation, tested |

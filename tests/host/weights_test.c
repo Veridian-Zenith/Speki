@@ -240,8 +240,17 @@ int main(void) {
     check("cfg_hidden_mismatch", parse_weights(bad, n, &s2) == SPEKI_W_ECONFIG,
           "4*16 != 60");
 
-    FRESH(); put_u32(bad + 68, 3);           // no such position scheme
-    check("cfg_bad_pos_kind", parse_weights(bad, n, &s2) == SPEKI_W_ECONFIG, "3");
+    FRESH(); put_u32(bad + 68, 4);           // no such position scheme
+    check("cfg_bad_pos_kind", parse_weights(bad, n, &s2) == SPEKI_W_ECONFIG, "4");
+
+    // Learned absolute positions: an encoder file, the current target. It has
+    // no rope table, so rope_theta is irrelevant and must not be required.
+    FRESH(); put_u32(bad + 68, SPEKI_W_POS_LEARNED); put_f32(bad + 56, 0.0f);
+    put_u32(bad + 52, SPEKI_W_FLAG_BI);
+    check("encoder_config_ok", parse_weights(bad, n, &s2) == SPEKI_W_OK,
+          "learned positions, bidirectional");
+    check("encoder_flags", (s2.cfg.flags & SPEKI_W_FLAG_BI) != 0 &&
+                           (s2.cfg.flags & SPEKI_W_FLAG_TIED) == 0, "bi");
 
     // A rope model with theta 0 would rotate every position by 1 radian. Only
     // rope reads the field, so the same zero is fine under ALiBi.
