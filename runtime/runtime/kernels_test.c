@@ -523,6 +523,74 @@ int kernels_test_main(void) {
         arena_destroy(&a);
     }
 
+    // ── Test relu_sq_f32 ───────────────────────────────────────────────────
+    {
+        Arena a = arena_create(1 << 16);
+        u32 n = 19;                    // 16 vector lanes + a 3-element tail
+        fp32* y = (fp32*)arena_alloc(&a, n * sizeof(fp32), 32);
+        for (u32 i = 0; i < n; i++) y[i] = (fp32)i - 9.0f;    // -9 .. 9
+
+        relu_sq_f32(y, n);
+        u32 errs = 0;
+        for (u32 i = 0; i < n; i++) {
+            fp32 v = (fp32)i - 9.0f;
+            fp32 want = v > 0.0f ? v * v : 0.0f;
+            if (y[i] != want) errs++;   // one max and one multiply: exact
+        }
+        KCHECK("relu_sq_f32", errs == 0);
+        KCHECK("relu_sq_zero_is_zero", y[9] == 0.0f);
+
+        arena_destroy(&a);
+    }
+
+    // ── Test ALiBi ─────────────────────────────────────────────────────────
+    {
+        Arena a = arena_create(1 << 16);
+        const u32 heads = 8;
+        fp32* slopes = (fp32*)arena_alloc(&a, heads * sizeof(fp32), 32);
+        alibi_slopes_f32(slopes, heads);
+
+        // 2^(-8*(h+1)/H): head 0 gets 2^-1 and the last gets 2^-8. Both are
+        // exact powers of two, so any error here is the exp, not the scale.
+        KCHECK("alibi_slope_head0", relerr_fp32(slopes[0], -0.5f) < 1e-7f);
+        KCHECK("alibi_slope_last",
+               relerr_fp32(slopes[heads - 1], -0.00390625f) < 1e-7f);
+
+        u32 mono = 1;
+        for (u32 h = 1; h < heads; h++) {
+            if (!(slopes[h] > slopes[h - 1])) { mono = 0; break; }
+        }
+        KCHECK("alibi_slopes_rise_toward_zero", mono);
+
+        // bias(k) = slope * (k - t). At t = 3 with slope -0.5, keys 0..4 get
+        // +1.5, +1.0, +0.5, 0, -0.5. Every one of those is exact in fp32.
+        const u32 n_k = 5, stride = 8;
+        fp32* s = (fp32*)arena_alloc(&a, stride * sizeof(fp32), 32);
+        for (u32 k = 0; k < stride; k++) s[k] = 0.0f;
+        alibi_bias_f32(s, stride, 1, n_k, 3, -0.5f);
+
+        const fp32 want[5] = {1.5f, 1.0f, 0.5f, 0.0f, -0.5f};
+        u32 errs = 0;
+        for (u32 k = 0; k < n_k; k++) {
+            if (!approx_eq(s[k], want[k], 1e-6f)) errs++;
+        }
+        KCHECK("alibi_bias_values", errs == 0);
+        // Keys past n_k-1 must not be touched: a stride bug shows up here
+        // rather than as a wrong score in a block that happens to be full.
+        KCHECK("alibi_bias_stops_at_n_k", s[n_k] == 0.0f);
+
+        // Two queries, one slope: the same key must score lower for the later
+        // query. This is what makes the bias a position signal at all.
+        fp32* two = (fp32*)arena_alloc(&a, 2 * stride * sizeof(fp32), 32);
+        for (u32 i = 0; i < 2 * stride; i++) two[i] = 0.0f;
+        alibi_bias_f32(two, stride, 2, 4, 0, -1.0f);
+        KCHECK("alibi_bias_rows", approx_eq(two[3], -3.0f, 1e-6f) &&
+                                  approx_eq(two[stride + 3], -2.0f, 1e-6f));
+        KCHECK("alibi_near_key_wins", two[stride + 3] > two[3]);
+
+        arena_destroy(&a);
+    }
+
     // ── Test rope_fill_f32 and rope_f32 ────────────────────────────────────
     {
         Arena a = arena_create(1 << 20);

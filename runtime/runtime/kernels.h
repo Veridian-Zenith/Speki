@@ -21,7 +21,10 @@
 //   softmax_f32:    row-wise softmax
 //   silu_f32:       x * sigmoid(x), element-wise
 //   residual_add_f32: element-wise y[i] += x[i]
-//   mul_f32:        element-wise y[i] *= x[i], the SwiGLU combine
+//   mul_f32:        element-wise y[i] *= x[i]
+//   relu_sq_f32:    y = max(y,0)^2, the MLP activation
+//   alibi_slopes_f32: per-head ALiBi slopes, once per model
+//   alibi_bias_f32: add the ALiBi distance bias to a block of scores
 //   rope_fill_f32:  cos/sin table for rotary position embedding, once
 //   rope_f32:       apply one table row to every head, the per-token work
 //
@@ -485,6 +488,88 @@ void mul_f32(fp32* __restrict__ y, const fp32* __restrict__ x, u32 n) {
         _mm256_storeu_ps(y + i, _mm256_mul_ps(yv, xv));
     }
     for (; i < n; i++) y[i] *= x[i];
+}
+
+// ─── relu_sq_f32: y = max(y, 0)^2 ────────────────────────────────────────
+//
+// The MLP activation for the custom model. SwiGLU needs three weight matrices
+// and an exp per element; squared ReLU needs two matrices and one max. On a
+// decoder whose time per token is weight bytes divided by memory bandwidth,
+// one fewer matrix per layer is a direct 20% saving, and the exp goes away.
+__attribute__((no_stack_protector, noinline))
+void relu_sq_f32(fp32* y, u32 n) {
+    const __m256 zero = _mm256_setzero_ps();
+    u32 i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 v = _mm256_max_ps(_mm256_loadu_ps(y + i), zero);
+        _mm256_storeu_ps(y + i, _mm256_mul_ps(v, v));
+    }
+    for (; i < n; i++) {
+        fp32 v = y[i] > 0.0f ? y[i] : 0.0f;
+        y[i] = v * v;
+    }
+}
+
+// ─── ALiBi ────────────────────────────────────────────────────────────────
+//
+// Attention with a linear bias on distance, instead of rope. The bias is
+//
+//   score[q][k] += slope[h] * (k - q)
+//
+// with a negative slope per head, so a key further back loses score. Nothing
+// rotates, nothing multiplies per Q or K element, and there is no per-position
+// table to build: the whole position signal is one add per score.
+//
+// The head slopes are the ALiBi geometric sequence, 2^(-8*(h+1)/H), which is
+// what makes different heads look at different distances: head 0 has the
+// steepest decay and head H-1 the flattest.
+//
+// Slopes are stored NEGATIVE. A positive slope would reward distant keys,
+// which trains but means the sign is applied in a second place, and a sign in
+// two places is a sign that eventually disagrees with itself.
+
+__attribute__((no_stack_protector, noinline))
+void alibi_slopes_f32(fp32* slopes, u32 n_heads) {
+    for (u32 h = 0; h < n_heads; h++) {
+        // 2^e = exp(e * ln2), in fp64, rounded once.
+        fp64 e = -8.0 * (fp64)(h + 1) / (fp64)n_heads;
+        slopes[h] = (fp32)-speki_expd(e * SPEKI_LN2);
+    }
+}
+
+// alibi_bias_f32(s, row_stride, n_q, n_k, q0, slope)
+//   s: fp32 score block, s[q*row_stride + k]
+//   q0: absolute position of the first query in this block
+//
+// Adds the bias to every key in 0..n_k-1, including keys a query cannot see;
+// the causal mask is the attention kernel's job, and masking before or after
+// an addition gives the same answer for the entries that survive.
+__attribute__((no_stack_protector, noinline))
+void alibi_bias_f32(fp32* __restrict__ s, u32 row_stride, u32 n_q, u32 n_k,
+                    u32 q0, fp32 slope) {
+    const __m256 vs    = _mm256_set1_ps(slope);
+    const __m256 eight = _mm256_set1_ps(8.0f);
+
+    for (u32 q = 0; q < n_q; q++) {
+        const u32 t = q0 + q;
+        fp32* row = s + (u64)q * row_stride;
+
+        // bias(k) = slope*k - slope*t, so the vector form is one fmsub and an
+        // add per 8 keys. The scalar tail continues from the same value, and
+        // the result is exact for the distances an attention block sees.
+        __m256 idx = _mm256_setr_ps(0, 1, 2, 3, 4, 5, 6, 7);
+        __m256 off = _mm256_set1_ps(slope * (fp32)t);
+
+        u32 k = 0;
+        for (; k + 8 <= n_k; k += 8) {
+            __m256 b = _mm256_fmsub_ps(vs, idx, off);
+            _mm256_storeu_ps(row + k,
+                             _mm256_add_ps(_mm256_loadu_ps(row + k), b));
+            idx = _mm256_add_ps(idx, eight);
+        }
+        fp32 b = slope * ((fp32)k - (fp32)t);
+        for (; k < n_k; k++, b += slope) row[k] += b;
+    }
 }
 
 // ─── rope_fill_f32: cos/sin table for rotary position embedding ────────────

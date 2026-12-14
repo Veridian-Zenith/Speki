@@ -30,7 +30,7 @@
 //     56  f32  rope_theta
 //     60  f32  rms_eps
 //     64  u32  n_pos_max
-//     68  u32  reserved     zero
+//     68  u32  pos_kind     0 rope, 1 ALiBi, 2 none (0 keeps old files valid)
 //
 //   n_tensors entries, 96 bytes each
 //     0   u64  off         offset of this tensor from data_off
@@ -65,6 +65,12 @@
 #define SPEKI_W_TABLE_OFF    (SPEKI_W_HEADER_BYTES + SPEKI_W_CONFIG_BYTES)
 #define SPEKI_W_ENTRY_BYTES  96
 #define SPEKI_W_FLAG_TIED    0x1u   // embedding matrix doubles as lm_head
+
+// How the model encodes position. rope is here because SmolLM2 uses it; the
+// custom model uses ALiBi, which needs no table and no per-element multiply.
+#define SPEKI_W_POS_ROPE   0u
+#define SPEKI_W_POS_ALIBI  1u
+#define SPEKI_W_POS_NOPE   2u
 #define SPEKI_W_NAME_BYTES   64
 #define SPEKI_W_MAX_DIMS     4
 #define SPEKI_W_ALIGN        32
@@ -100,6 +106,7 @@ typedef struct ModelConfig {
     fp32 rope_theta;
     fp32 rms_eps;
     u32  n_pos_max;
+    u32  pos_kind;     // SPEKI_W_POS_*
 } ModelConfig;
 
 // A parsed weight file. `base` points at the whole mapping (or at a buffer, in
@@ -210,6 +217,7 @@ static inline int parse_weights(const void* buf, u64 nbytes, WeightSet* ws) {
     cfg.rope_theta   = w_lef(b + 56);
     cfg.rms_eps      = w_lef(b + 60);
     cfg.n_pos_max    = w_le32(b + 64);
+    cfg.pos_kind     = w_le32(b + 68);
 
     if (cfg.n_layers == 0 || cfg.hidden == 0 || cfg.n_heads == 0 ||
         cfg.head_dim == 0 || cfg.intermediate == 0 || cfg.vocab == 0 ||
@@ -220,6 +228,11 @@ static inline int parse_weights(const void* buf, u64 nbytes, WeightSet* ws) {
     // or the top half of every head is silently left unrotated.
     if (cfg.head_dim & 1u) return SPEKI_W_ECONFIG;
     if (cfg.n_heads * cfg.head_dim != cfg.hidden) return SPEKI_W_ECONFIG;
+    if (cfg.pos_kind > SPEKI_W_POS_NOPE) return SPEKI_W_ECONFIG;
+    // A rope model with no usable base silently rotates every position by
+    // theta^0 = 1. ALiBi and none do not read the field at all.
+    if (cfg.pos_kind == SPEKI_W_POS_ROPE && !(cfg.rope_theta > 0.0f))
+        return SPEKI_W_ECONFIG;
 
     // Validate the whole table before writing anything into `ws`, so a caller
     // never ends up with a half-populated set from a rejected file.

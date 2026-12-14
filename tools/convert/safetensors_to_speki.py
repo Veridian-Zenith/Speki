@@ -35,11 +35,13 @@ MAX_DIMS = 4
 ALIGN = 32
 DT_F32, DT_F16 = 0, 1
 FLAG_TIED = 1
+POS_ROPE, POS_ALIBI, POS_NOPE = 0, 1, 2
+POS_KINDS = {"rope": POS_ROPE, "alibi": POS_ALIBI, "nope": POS_NOPE}
 
 
 CONFIG_KEYS = ("n_layers", "hidden", "n_heads", "n_kv_heads", "head_dim",
                "intermediate", "vocab", "flags", "rope_theta", "rms_eps",
-               "n_pos_max")
+               "n_pos_max", "pos_kind")
 
 
 def load_config(path):
@@ -75,7 +77,12 @@ def load_config(path):
         "rope_theta": float(theta),
         "rms_eps": float(c.get("rms_norm_eps", 1e-5)),
         "n_pos_max": int(c.get("max_position_embeddings", 2048)),
+        "pos_kind": POS_KINDS.get(str(c.get("position", "rope")).lower(),
+                                  POS_ROPE),
     }
+
+    if cfg["pos_kind"] == POS_ROPE and not cfg["rope_theta"] > 0:
+        raise SystemExit(f"{path}: rope needs a positive rope_theta")
 
     missing = [k for k in ("n_layers", "hidden", "intermediate", "vocab")
                if not cfg[k]]
@@ -96,12 +103,12 @@ def pack_config(cfg):
                        cfg["n_kv_heads"], cfg["head_dim"],
                        cfg["intermediate"], cfg["vocab"], cfg["flags"],
                        cfg["rope_theta"], cfg["rms_eps"],
-                       cfg["n_pos_max"], 0)
+                       cfg["n_pos_max"], cfg["pos_kind"])
 
 
 def unpack_config(raw):
     return dict(zip(CONFIG_KEYS,
-                    struct.unpack("<8IffII", raw[:CONFIG_BYTES])[:11]))
+                    struct.unpack("<8IffII", raw[:CONFIG_BYTES])))
 
 
 def find_config(src, given=None):
@@ -331,6 +338,7 @@ def self_test():
         check("cfg_theta", cfg["rope_theta"] == 10000.0, str(cfg["rope_theta"]))
         check("cfg_tied", cfg["flags"] == FLAG_TIED, str(cfg["flags"]))
         check("cfg_n_pos", cfg["n_pos_max"] == 512, str(cfg["n_pos_max"]))
+        check("cfg_pos_kind", cfg["pos_kind"] == POS_ROPE, str(cfg["pos_kind"]))
         check("names", set(got) == set(tensors))
         for name, a in tensors.items():
             dt, shape, arr = got[name]

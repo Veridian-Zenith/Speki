@@ -24,6 +24,7 @@ every weight it touches, and there is no debugger for that.
 | [SECURITY.md](SECURITY.md) | reporting; the failure modes that matter in a runtime with no libc |
 | [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) | conduct, mods and admins included |
 | [docs/architecture.md](docs/architecture.md) | freestanding constraints, `_start`, why exp is fp64 |
+| [docs/model.md](docs/model.md) | the target architecture, and why each piece is what it is |
 | [docs/toolchain.md](docs/toolchain.md) | requirements, presets, knobs, the arch floor |
 | [CMakePresets.md](CMakePresets.md) | preset-by-preset detail |
 
@@ -78,7 +79,10 @@ runtime needs neither. Model files belong in `build/` (ignored by git) and are
 not committed.
 
 SmolLM2-135M is the test bed while the custom model is being built. It is not
-the target, and no code path assumes it.
+the target, and no code path assumes it: the config in the file says which
+position scheme to use, so a rope file and an ALiBi file run through the same
+runtime. [docs/model.md](docs/model.md) has the target shape and the numbers
+behind it.
 
 ## Roadmap
 
@@ -89,7 +93,9 @@ is trustworthy.
 - [x] Tensor types (1D/2D/3D, fp32/fp16/i8)
 - [x] Math kernels: dot, gemm, silu, softmax, rmsnorm, exp
 - [x] `rope_fill_f32` / `rope_f32`: rotary position embedding
-- [ ] Remaining transformer pieces: `layernorm`, `gelu`, attention
+- [x] Position encoding: rope (test bed) and ALiBi (target model)
+- [ ] Attention kernel: QK^T, bias, mask, softmax, weighted sum
+- [ ] Remaining transformer pieces: `layernorm`, `gelu` (neither is used by the target model)
 - [ ] Layer primitives: embedding lookup, linear, MLP block, residual
 - [x] Weight loading: flat FP16 file, converted from safetensors
 - [ ] Tokenizer (BPE, byte-level)
@@ -117,7 +123,9 @@ its header comment. They do not exist yet.
 | `gemm_f16_f32` | 4×16 register tile, packed B panel, K-blocked, tested |
 | `rmsnorm_f32` | Tested |
 | `residual_add_f32` | Tested |
-| `mul_f32` | SwiGLU combine, tested |
+| `mul_f32` | Element-wise multiply, tested |
+| `relu_sq_f32` | `max(x,0)^2` MLP activation, tested |
+| `alibi_slopes_f32`, `alibi_bias_f32` | Per-head slope and distance bias, tested |
 | `rope_f32` | Llama pairing, table built once per sequence, tested |
 | `weights.h` | Flat FP16 file, mmap'd, self-describing config, tested |
 | `mathf.h` exp | Hand-rolled, ~1 ulp of fp32, scalar + AVX2 |

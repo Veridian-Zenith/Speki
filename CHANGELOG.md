@@ -62,6 +62,11 @@ useful part.
 
 ### Changed
 
+- The target architecture is decided and written down in `docs/model.md`:
+  24 layers, hidden 768, 12 heads of 64, plain multi-head attention, squared
+  ReLU MLP, ALiBi, 8192-token vocab, tied embeddings, 138M parameters. The
+  runtime already runs a rope file and an ALiBi file through the same code, so
+  SmolLM2-135M remains usable as a test bed while the custom model is built.
 - `gemm_f16_f32` rewritten from one row × 8 columns in place to a 4×16
   register tile with a packed B panel and a 256-element K block. B is
   row-major, so the old loop read 32 bytes per 2 KB row: a new page every k
@@ -71,6 +76,16 @@ useful part.
   `stride_b`; `tensor_munmap` only unmaps tensors that were mapped.
 - GPU environment variables are global (`environment.d` and `set -gx`), not
   only in one fish session.
+- `alibi_slopes_f32` and `alibi_bias_f32`: the whole position signal as one
+  add per attention score, `score += slope[h] * (key - query)`, with the
+  standard 2^(-8(h+1)/H) slopes stored negative. No table, no per-element
+  multiply, no rope rotation.
+- `relu_sq_f32`: `max(x,0)^2`, the MLP activation. Two weight matrices per MLP
+  instead of SwiGLU's three, and no `exp` in the hot loop.
+- The weight config gains `pos_kind` (0 rope, 1 ALiBi, 2 none) in the field
+  that was reserved, so the format version did not change and old files still
+  parse. A rope file with `rope_theta <= 0` is rejected; ALiBi ignores the
+  field.
 - The build has no warnings left: the unused dot products in `kernels.h` are
   `static inline`, and the host suite no longer sizes static arrays from a
   `const int`, which is a static VLA and a GNU extension.

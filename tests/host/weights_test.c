@@ -83,8 +83,8 @@ static void put_config(u8* b) {
     put_u32(b + 52, SPEKI_W_FLAG_TIED);
     put_f32(b + 56, 10000.0f);   // rope_theta
     put_f32(b + 60, 1e-5f);      // rms_eps
-    put_u32(b + 64, 512);        // n_pos_max
-    put_u32(b + 68, 0);          // reserved
+    put_u32(b + 64, 512);             // n_pos_max
+    put_u32(b + 68, SPEKI_W_POS_ALIBI);   // ALiBi, as the custom model uses
 }
 
 static u64 build(u8* b) {
@@ -142,6 +142,7 @@ int main(void) {
              ws.cfg.rms_eps, ws.cfg.n_pos_max);
     check("cfg_rope", ws.cfg.rope_theta == 10000.0f && ws.cfg.n_pos_max == 512,
           d);
+    check("cfg_pos_kind", ws.cfg.pos_kind == SPEKI_W_POS_ALIBI, "alibi");
 
     printf("\naccept:\n");
     check("n_tensors", ws.n_tensors == NT, "3");
@@ -238,6 +239,19 @@ int main(void) {
     FRESH(); put_u32(bad + 28, 60);          // 4 heads * 16 != 60
     check("cfg_hidden_mismatch", parse_weights(bad, n, &s2) == SPEKI_W_ECONFIG,
           "4*16 != 60");
+
+    FRESH(); put_u32(bad + 68, 3);           // no such position scheme
+    check("cfg_bad_pos_kind", parse_weights(bad, n, &s2) == SPEKI_W_ECONFIG, "3");
+
+    // A rope model with theta 0 would rotate every position by 1 radian. Only
+    // rope reads the field, so the same zero is fine under ALiBi.
+    FRESH(); put_u32(bad + 68, SPEKI_W_POS_ROPE); put_f32(bad + 56, 0.0f);
+    check("cfg_rope_without_theta", parse_weights(bad, n, &s2) == SPEKI_W_ECONFIG,
+          "rope, theta 0");
+
+    FRESH(); put_u32(bad + 68, SPEKI_W_POS_ALIBI); put_f32(bad + 56, 0.0f);
+    check("alibi_ignores_theta", parse_weights(bad, n, &s2) == SPEKI_W_OK,
+          "theta 0 is fine");
 
     printf("\nfile:\n");
     char path[] = "/tmp/speki_weights_XXXXXX";
