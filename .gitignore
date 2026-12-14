@@ -49,6 +49,7 @@ corpus/*
 *.bin
 *.gguf
 *.safetensors
+*.spekiw
 
 # Keep the directory itself so a fresh clone has somewhere to put a corpus.
 !corpus/.gitkeep

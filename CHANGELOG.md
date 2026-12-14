@@ -34,6 +34,18 @@ useful part.
   get the (head_dim/2)-th root of theta except a hard-coded table.
 - The bench covers rope (table build and per-position apply separately, since
   only the apply scales with prefill length).
+- `mul_f32`: `y[i] *= x[i]`, the SwiGLU combine that follows `silu_f32` in
+  place on the gate buffer.
+- `weights.h`: the flat weight file the forward pass will read. A 24-byte
+  header, 96-byte entries (name, dims, dtype, offset) and a 32-byte-aligned
+  payload, all little-endian. `weights_open` mmaps the file read-only, so the
+  model is never copied; `parse_weights` checks every entry against the file
+  size before anything reads it. `tests/host/weights_test.c` proves the reader
+  accepts a good file and rejects thirteen kinds of broken one.
+- `tools/convert/safetensors_to_speki.py`: rewrites safetensors (F32, F16 or
+  BF16) into that file. `--self-test` builds a synthetic safetensors file,
+  converts it and checks the result byte for byte, so the converter is tested
+  without a download.
 
 ### Changed
 

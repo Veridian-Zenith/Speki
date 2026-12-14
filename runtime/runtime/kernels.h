@@ -21,6 +21,7 @@
 //   softmax_f32:    row-wise softmax
 //   silu_f32:       x * sigmoid(x), element-wise
 //   residual_add_f32: element-wise y[i] += x[i]
+//   mul_f32:        element-wise y[i] *= x[i], the SwiGLU combine
 //   rope_fill_f32:  cos/sin table for rotary position embedding, once
 //   rope_f32:       apply one table row to every head, the per-token work
 //
@@ -468,6 +469,22 @@ void residual_add_f32(fp32* y, const fp32* x, u32 n) {
         _mm256_storeu_ps(y + i, _mm256_add_ps(yv, xv));
     }
     for (; i < n; i++) y[i] += x[i];
+}
+
+// ─── mul_f32: y[i] *= x[i] ─────────────────────────────────────────────────
+//
+// The SwiGLU combine: silu_f32 runs in place on the gate buffer, then this
+// multiplies it by the up buffer. Same in-place shape as residual_add_f32 so
+// the MLP block reads as two calls in a row.
+__attribute__((no_stack_protector, noinline))
+void mul_f32(fp32* __restrict__ y, const fp32* __restrict__ x, u32 n) {
+    u32 i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 yv = _mm256_loadu_ps(y + i);
+        __m256 xv = _mm256_loadu_ps(x + i);
+        _mm256_storeu_ps(y + i, _mm256_mul_ps(yv, xv));
+    }
+    for (; i < n; i++) y[i] *= x[i];
 }
 
 // ─── rope_fill_f32: cos/sin table for rotary position embedding ────────────

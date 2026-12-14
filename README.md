@@ -72,7 +72,7 @@ is trustworthy.
 - [x] `rope_fill_f32` / `rope_f32`: rotary position embedding
 - [ ] Remaining transformer pieces: `layernorm`, `gelu`, attention
 - [ ] Layer primitives: embedding lookup, linear, MLP block, residual
-- [ ] Weight loading (a simple format first, then GGUF/safetensors)
+- [x] Weight loading: flat FP16 file, converted from safetensors
 - [ ] Tokenizer (BPE, byte-level)
 - [ ] Forward pass + logits
 - [ ] Generation loop: sampling, KV cache
@@ -98,7 +98,9 @@ its header comment. They do not exist yet.
 | `gemm_f16_f32` | 4×16 register tile, packed B panel, K-blocked, tested |
 | `rmsnorm_f32` | Tested |
 | `residual_add_f32` | Tested |
+| `mul_f32` | SwiGLU combine, tested |
 | `rope_f32` | Llama pairing, table built once per sequence, tested |
+| `weights.h` | Flat FP16 file, mmap'd, 96-byte entries, tested |
 | `mathf.h` exp | Hand-rolled, ~1 ulp of fp32, scalar + AVX2 |
 
 ### Known-broken or missing
@@ -108,8 +110,9 @@ of what still has to be built.
 
 **Not built yet:**
 
-- **No model.** No tokenizer, no weight loading, no forward pass, no
-  generation loop. `tools/quantize/` is an empty directory.
+- **No model.** The weight file and its reader exist (`weights.h`, written by
+  `tools/convert`), but there is no tokenizer, no forward pass and no
+  generation loop. `tools/quantize/` has source but no working tool.
 - **No BLAS seam.** `runtime/crt/raw_blas.h` is a comment-only stub, so there
   is no backend abstraction yet. When it arrives, the contract should be
   BLAS-shaped rather than MKL-shaped: MKL is a performance choice on machines

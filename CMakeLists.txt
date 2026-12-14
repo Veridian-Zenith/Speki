@@ -150,4 +150,22 @@ if(SPEKI_HOST_TESTS)
   set_target_properties(speki_kernels_bench PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/.."
   )
+
+  # The weight-file reader: not a kernel, so a separate binary. It checks the
+  # format tools/convert writes, including every malformed file the parser is
+  # supposed to reject.
+  add_executable(speki_weights_host EXCLUDE_FROM_ALL
+    tests/host/weights_test.c
+  )
+  target_include_directories(speki_weights_host PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+  )
+  target_compile_options(speki_weights_host PRIVATE
+    -O2 -Wall -Wextra -march=native
+  )
+  target_link_libraries(speki_weights_host PRIVATE)
+  set_target_properties(speki_weights_host PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/.."
+  )
+  add_test(NAME weights_format COMMAND speki_weights_host)
 endif()

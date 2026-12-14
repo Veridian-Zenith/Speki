@@ -501,6 +501,28 @@ int kernels_test_main(void) {
         arena_destroy(&a);
     }
 
+    // ── Test mul_f32 ───────────────────────────────────────────────────────
+    {
+        Arena a = arena_create(1 << 16);
+        u32 n = 19;                    // 16 vector lanes + a 3-element tail
+        fp32* y = (fp32*)arena_alloc(&a, n * sizeof(fp32), 32);
+        fp32* x = (fp32*)arena_alloc(&a, n * sizeof(fp32), 32);
+        for (u32 i = 0; i < n; i++) {
+            y[i] = (fp32)(i + 1) * 0.5f;
+            x[i] = (fp32)(i + 1) * -0.25f;
+        }
+
+        mul_f32(y, x, n);
+        u32 errs = 0;
+        for (u32 i = 0; i < n; i++) {
+            fp32 want = ((fp32)(i + 1) * 0.5f) * ((fp32)(i + 1) * -0.25f);
+            if (!approx_eq(y[i], want, 1e-5f)) errs++;
+        }
+        KCHECK("mul_f32", errs == 0);
+
+        arena_destroy(&a);
+    }
+
     // ── Test rope_fill_f32 and rope_f32 ────────────────────────────────────
     {
         Arena a = arena_create(1 << 20);
