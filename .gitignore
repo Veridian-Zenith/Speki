@@ -53,6 +53,3 @@ corpus/*
 
 # Keep the directory itself so a fresh clone has somewhere to put a corpus.
 !corpus/.gitkeep
-# ─── Python tool bytecode ───────────────────────────────────────────────────
-__pycache__/
-*.pyc

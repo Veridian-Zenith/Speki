@@ -62,6 +62,14 @@ useful part.
 
 ### Changed
 
+- The converter is C now (`tools/convert/safetensors_to_speki.c`) and the Python
+  script is gone. It links the runtime's own `weights.h` and `f16c.h`, so the
+  writer and the reader share one definition of every field and one rounding
+  mode. It carries the smallest JSON reader that a safetensors header and a
+  config.json need, about 120 lines, instead of a language runtime and numpy.
+  Both model files convert byte for byte identically to the Python output, so
+  the change is verified rather than assumed. It also fixes a BF16 element
+  size: 2 bytes, not 4.
 - **The target is an encoder, not a chat model.** One pass over a fixed-length
   input, then a pooled vector: no KV cache, no sampling, no tokenizer in the
   runtime. `docs/model.md` is rewritten around that. The decoder design

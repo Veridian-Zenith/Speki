@@ -169,6 +169,24 @@ if(SPEKI_HOST_TESTS)
   )
   add_test(NAME weights_format COMMAND speki_weights_host)
 
+  # safetensors -> .spekiw. A C tool on purpose: it uses the runtime's own
+  # weights.h for the layout and its f16c helpers for the conversion, so the
+  # writer and the reader cannot drift apart. --self-test needs no model.
+  add_executable(speki_convert EXCLUDE_FROM_ALL
+    tools/convert/safetensors_to_speki.c
+  )
+  target_include_directories(speki_convert PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+  )
+  target_compile_options(speki_convert PRIVATE
+    -O2 -Wall -Wextra -march=native
+  )
+  target_link_libraries(speki_convert PRIVATE)
+  set_target_properties(speki_convert PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/.."
+  )
+  add_test(NAME convert_self_test COMMAND speki_convert --self-test)
+
   # Prints the config and tensor list of a .spekiw file through the runtime's
   # own header, so a conversion can be checked before the forward pass exists.
   add_executable(speki_weights_dump EXCLUDE_FROM_ALL

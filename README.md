@@ -70,13 +70,18 @@ Nothing in the runtime names a model, so a new architecture variant is a new
 file, not a new binary.
 
 ```sh
-python3 tools/convert/safetensors_to_speki.py model.safetensors model.spekiw
-./build/speki_weights_dump model.spekiw     # config and every tensor
+cmake --build build/cmake --target speki_convert speki_weights_dump
+./build/speki_convert model.safetensors model.spekiw   # config.json beside it
+./build/speki_weights_dump model.spekiw                # config and every tensor
 ```
 
-The converter needs numpy and a `config.json` next to the checkpoint. The
-runtime needs neither. Model files belong in `build/` (ignored by git) and are
-not committed.
+The converter is C, built with the same toolchain as the runtime: no
+interpreter, no numpy, and it includes `weights.h` so the writer and the reader
+share one definition of the layout. `./build/speki_convert --self-test` writes a
+small checkpoint, converts it and reads it back through the runtime header, so
+it is tested without a model download.
+
+Model files belong in `build/` (ignored by git) and are not committed.
 
 The target is an encoder, not a chat model: one pass over a fixed-length
 input, then a pooled vector. all-MiniLM-L6-v2 is what runs now, and SmolLM2-135M
