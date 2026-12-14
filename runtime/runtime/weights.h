@@ -17,6 +17,21 @@
 //     12  u32  n_tensors
 //     16  u64  data_off    absolute file offset of the tensor data
 //
+//   model config, 48 bytes. The file describes its own shape, so the runtime
+//   has no SmolLM2 constants in it: point it at another model and it runs.
+//     24  u32  n_layers
+//     28  u32  hidden
+//     32  u32  n_heads
+//     36  u32  n_kv_heads   equal to n_heads without grouped-query attention
+//     40  u32  head_dim
+//     44  u32  intermediate
+//     48  u32  vocab
+//     52  u32  flags        bit 0: embedding matrix is tied to lm_head
+//     56  f32  rope_theta
+//     60  f32  rms_eps
+//     64  u32  n_pos_max
+//     68  u32  reserved     zero
+//
 //   n_tensors entries, 96 bytes each
 //     0   u64  off         offset of this tensor from data_off
 //     8   u32  n_elems     product of dims
@@ -46,7 +61,10 @@
 #define SPEKI_W_MAGIC        "SPEKIW01"
 #define SPEKI_W_VERSION      1
 #define SPEKI_W_HEADER_BYTES 24
+#define SPEKI_W_CONFIG_BYTES 48
+#define SPEKI_W_TABLE_OFF    (SPEKI_W_HEADER_BYTES + SPEKI_W_CONFIG_BYTES)
 #define SPEKI_W_ENTRY_BYTES  96
+#define SPEKI_W_FLAG_TIED    0x1u   // embedding matrix doubles as lm_head
 #define SPEKI_W_NAME_BYTES   64
 #define SPEKI_W_MAX_DIMS     4
 #define SPEKI_W_ALIGN        32
@@ -64,16 +82,36 @@
 #define SPEKI_W_ESHAPE     -8   // ndim outside 1..4, or n_elems != product
 #define SPEKI_W_ENAME      -9   // empty, or no NUL inside name[64]
 #define SPEKI_W_EIO        -10  // open / lseek / mmap failed
+#define SPEKI_W_ECONFIG    -11  // missing or impossible model config
+
+// Model hyperparameters, read from the file rather than compiled in. Any
+// Llama-style model fits this: the runtime derives its buffer sizes and loop
+// counts from these numbers, so a new architecture variant is a new file, not
+// a new binary.
+typedef struct ModelConfig {
+    u32  n_layers;
+    u32  hidden;
+    u32  n_heads;
+    u32  n_kv_heads;
+    u32  head_dim;
+    u32  intermediate;
+    u32  vocab;
+    u32  flags;
+    fp32 rope_theta;
+    fp32 rms_eps;
+    u32  n_pos_max;
+} ModelConfig;
 
 // A parsed weight file. `base` points at the whole mapping (or at a buffer, in
 // a test) and every accessor is read-only: weights are never written after
 // conversion, so the kernel can take plain const pointers.
 typedef struct WeightSet {
-    const u8* base;
-    u64       nbytes;      // file size
-    u64       map_len;     // bytes mapped, page-rounded; 0 when not mmap'd
-    u64       data_off;
-    u32       n_tensors;
+    const u8*   base;
+    u64         nbytes;    // file size
+    u64         map_len;   // bytes mapped, page-rounded; 0 when not mmap'd
+    u64         data_off;
+    u32         n_tensors;
+    ModelConfig cfg;
 } WeightSet;
 
 // One tensor, as the forward pass wants it: a typed pointer plus its shape.
@@ -95,8 +133,18 @@ static inline u64 w_le64(const u8* p) {
     return (u64)w_le32(p) | ((u64)w_le32(p + 4) << 32);
 }
 
+// w_lef — a float from its little-endian bit pattern. The memcpy keeps this
+// free of aliasing assumptions, so the build does not have to rely on
+// -fno-strict-aliasing to stay correct.
+static inline fp32 w_lef(const u8* p) {
+    u32 u = w_le32(p);
+    fp32 f;
+    __builtin_memcpy(&f, &u, 4);
+    return f;
+}
+
 static inline const u8* w_entry(const WeightSet* ws, u32 i) {
-    return ws->base + SPEKI_W_HEADER_BYTES + (u64)i * SPEKI_W_ENTRY_BYTES;
+    return ws->base + SPEKI_W_TABLE_OFF + (u64)i * SPEKI_W_ENTRY_BYTES;
 }
 
 static inline const char* weights_strerror(int rc) {
@@ -112,6 +160,7 @@ static inline const char* weights_strerror(int rc) {
         case SPEKI_W_ESHAPE:    return "bad shape (ndim 1..4, n_elems = product)";
         case SPEKI_W_ENAME:     return "name empty or not NUL-terminated";
         case SPEKI_W_EIO:       return "open, lseek or mmap failed";
+        case SPEKI_W_ECONFIG:   return "model config missing or impossible";
         default:                return "unknown error";
     }
 }
@@ -138,18 +187,44 @@ static inline int parse_weights(const void* buf, u64 nbytes, WeightSet* ws) {
 
     u32 n = w_le32(b + 12);
 
-    // 24 + 96*n must fit, in u64: 96*n overflows u32 for n above 44 million,
+    // 72 + 96*n must fit, in u64: 96*n overflows u32 for n above 44 million,
     // which a corrupt count can easily be.
-    u64 table = SPEKI_W_HEADER_BYTES + (u64)n * SPEKI_W_ENTRY_BYTES;
+    u64 table = SPEKI_W_TABLE_OFF + (u64)n * SPEKI_W_ENTRY_BYTES;
     if (n == 0 || table > nbytes) return SPEKI_W_ECOUNT;
 
     u64 data_off = w_le64(b + 16);
     if (data_off < table || data_off > nbytes) return SPEKI_W_EDATAOFF;
 
+    // The model config. A zero here is not a default: it is a file that would
+    // make the forward pass allocate nothing and loop zero times, which looks
+    // like a silent zero output rather than a bad file.
+    ModelConfig cfg;
+    cfg.n_layers     = w_le32(b + 24);
+    cfg.hidden       = w_le32(b + 28);
+    cfg.n_heads      = w_le32(b + 32);
+    cfg.n_kv_heads   = w_le32(b + 36);
+    cfg.head_dim     = w_le32(b + 40);
+    cfg.intermediate = w_le32(b + 44);
+    cfg.vocab        = w_le32(b + 48);
+    cfg.flags        = w_le32(b + 52);
+    cfg.rope_theta   = w_lef(b + 56);
+    cfg.rms_eps      = w_lef(b + 60);
+    cfg.n_pos_max    = w_le32(b + 64);
+
+    if (cfg.n_layers == 0 || cfg.hidden == 0 || cfg.n_heads == 0 ||
+        cfg.head_dim == 0 || cfg.intermediate == 0 || cfg.vocab == 0 ||
+        cfg.n_pos_max == 0) return SPEKI_W_ECONFIG;
+    if (cfg.n_kv_heads == 0 || cfg.n_kv_heads > cfg.n_heads)
+        return SPEKI_W_ECONFIG;
+    // rope rotates (i, i + head_dim/2) pairs, so the head width must be even
+    // or the top half of every head is silently left unrotated.
+    if (cfg.head_dim & 1u) return SPEKI_W_ECONFIG;
+    if (cfg.n_heads * cfg.head_dim != cfg.hidden) return SPEKI_W_ECONFIG;
+
     // Validate the whole table before writing anything into `ws`, so a caller
     // never ends up with a half-populated set from a rejected file.
     for (u32 i = 0; i < n; i++) {
-        const u8* e = b + SPEKI_W_HEADER_BYTES + (u64)i * SPEKI_W_ENTRY_BYTES;
+        const u8* e = b + SPEKI_W_TABLE_OFF + (u64)i * SPEKI_W_ENTRY_BYTES;
 
         u64 off     = w_le64(e);
         u32 n_elems = w_le32(e + 8);
@@ -186,6 +261,7 @@ static inline int parse_weights(const void* buf, u64 nbytes, WeightSet* ws) {
     ws->map_len   = 0;      // no mapping yet; weights_open records the real one
     ws->data_off  = data_off;
     ws->n_tensors = n;
+    ws->cfg       = cfg;
     return SPEKI_W_OK;
 }
 

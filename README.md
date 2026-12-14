@@ -61,6 +61,25 @@ Requires clang, lld, cmake >= 3.20, ninja. Nothing else.
 `build.sh` still exists as a fallback if cmake is unavailable, but it is not
 the primary path and its flags are not kept in sync automatically.
 
+## Weights
+
+The runtime reads one flat FP16 file and gets the model's shape from the file
+itself: layer count, hidden size, head layout, vocab, rope theta, RMS epsilon.
+Nothing in the runtime names a model, so a new architecture variant is a new
+file, not a new binary.
+
+```sh
+python3 tools/convert/safetensors_to_speki.py model.safetensors model.spekiw
+./build/speki_weights_dump model.spekiw     # config and every tensor
+```
+
+The converter needs numpy and a `config.json` next to the checkpoint. The
+runtime needs neither. Model files belong in `build/` (ignored by git) and are
+not committed.
+
+SmolLM2-135M is the test bed while the custom model is being built. It is not
+the target, and no code path assumes it.
+
 ## Roadmap
 
 Rough order of work. Each layer is only worth building once the one below it
@@ -100,7 +119,7 @@ its header comment. They do not exist yet.
 | `residual_add_f32` | Tested |
 | `mul_f32` | SwiGLU combine, tested |
 | `rope_f32` | Llama pairing, table built once per sequence, tested |
-| `weights.h` | Flat FP16 file, mmap'd, 96-byte entries, tested |
+| `weights.h` | Flat FP16 file, mmap'd, self-describing config, tested |
 | `mathf.h` exp | Hand-rolled, ~1 ulp of fp32, scalar + AVX2 |
 
 ### Known-broken or missing

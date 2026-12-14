@@ -27,11 +27,92 @@ import numpy as np
 MAGIC = b"SPEKIW01"
 VERSION = 1
 HEADER_BYTES = 24
+CONFIG_BYTES = 48
+TABLE_OFF = HEADER_BYTES + CONFIG_BYTES
 ENTRY_BYTES = 96
 NAME_BYTES = 64
 MAX_DIMS = 4
 ALIGN = 32
 DT_F32, DT_F16 = 0, 1
+FLAG_TIED = 1
+
+
+CONFIG_KEYS = ("n_layers", "hidden", "n_heads", "n_kv_heads", "head_dim",
+               "intermediate", "vocab", "flags", "rope_theta", "rms_eps",
+               "n_pos_max")
+
+
+def load_config(path):
+    """Read a Hugging Face config.json into the fields the runtime needs.
+
+    Every field has a fallback because the naming is not consistent across
+    model families, and `head_dim` is often absent even in Llama configs --
+    SmolLM2-135M omits it and expects hidden // n_heads.
+    """
+    with open(path) as f:
+        c = json.load(f)
+
+    hidden = int(c.get("hidden_size") or c.get("n_embd"))
+    n_heads = int(c.get("num_attention_heads") or c.get("n_head"))
+    n_kv = int(c.get("num_key_value_heads") or n_heads)
+    head_dim = int(c.get("head_dim") or hidden // n_heads)
+
+    # rope_theta is a float in plain models and a dict under rope_scaling;
+    # a dict here would mean a scaled variant this runtime does not implement.
+    theta = c.get("rope_theta", 10000.0)
+    if not isinstance(theta, (int, float)):
+        theta = 10000.0
+
+    cfg = {
+        "n_layers": int(c.get("num_hidden_layers") or c.get("n_layer")),
+        "hidden": hidden,
+        "n_heads": n_heads,
+        "n_kv_heads": n_kv,
+        "head_dim": head_dim,
+        "intermediate": int(c.get("intermediate_size") or c.get("n_inner")),
+        "vocab": int(c.get("vocab_size")),
+        "flags": FLAG_TIED if c.get("tie_word_embeddings") else 0,
+        "rope_theta": float(theta),
+        "rms_eps": float(c.get("rms_norm_eps", 1e-5)),
+        "n_pos_max": int(c.get("max_position_embeddings", 2048)),
+    }
+
+    missing = [k for k in ("n_layers", "hidden", "intermediate", "vocab")
+               if not cfg[k]]
+    if missing:
+        raise SystemExit(f"{path}: missing {', '.join(missing)}")
+    # The reader enforces this too. Checking here means the message names the
+    # config file instead of "bad shape" after a 270 MB write.
+    if n_heads * head_dim != hidden:
+        raise SystemExit(
+            f"{path}: n_heads * head_dim = {n_heads * head_dim} but hidden "
+            f"is {hidden}")
+    return cfg
+
+
+def pack_config(cfg):
+    return struct.pack("<8IffII",
+                       cfg["n_layers"], cfg["hidden"], cfg["n_heads"],
+                       cfg["n_kv_heads"], cfg["head_dim"],
+                       cfg["intermediate"], cfg["vocab"], cfg["flags"],
+                       cfg["rope_theta"], cfg["rms_eps"],
+                       cfg["n_pos_max"], 0)
+
+
+def unpack_config(raw):
+    return dict(zip(CONFIG_KEYS,
+                    struct.unpack("<8IffII", raw[:CONFIG_BYTES])[:11]))
+
+
+def find_config(src, given=None):
+    """--config wins, otherwise config.json next to the safetensors file."""
+    if given:
+        return load_config(given)
+    cand = os.path.join(os.path.dirname(os.path.abspath(src)), "config.json")
+    if os.path.exists(cand):
+        return load_config(cand)
+    raise SystemExit(
+        f"no config.json next to {src}; pass --config <config.json>")
 
 
 def _read_header(path):
@@ -89,8 +170,9 @@ def _to_f32(dtype, a):
     return a.astype("<f4")
 
 
-def convert(src, dst, force_f32=False):
+def convert(src, dst, force_f32=False, config_path=None):
     """Rewrite src (safetensors) as dst (speki). Returns (tensors, params, bytes)."""
+    cfg = find_config(src, config_path)
     hdr, data_start = _read_header(src)
     names = [k for k in hdr if k != "__metadata__"]
     if not names:
@@ -118,13 +200,14 @@ def convert(src, dst, force_f32=False):
         off += (size + ALIGN - 1) // ALIGN * ALIGN
         params += arr.size
 
-    data_off = HEADER_BYTES + ENTRY_BYTES * len(items)
+    data_off = TABLE_OFF + ENTRY_BYTES * len(items)
     data_off = (data_off + ALIGN - 1) // ALIGN * ALIGN
 
     with open(dst, "wb") as f:
         f.write(MAGIC)
         f.write(struct.pack("<II", VERSION, len(items)))
         f.write(struct.pack("<Q", data_off))
+        f.write(pack_config(cfg))
 
         for name, dt, shape, arr, tensor_off in items:
             dims = list(shape) + [0] * (MAX_DIMS - len(shape))
@@ -146,7 +229,7 @@ def convert(src, dst, force_f32=False):
 
 
 def read_speki(path):
-    """Read a speki weight file back as {name: (dtype, shape, array)}."""
+    """Read a speki weight file back as (config, {name: (dtype, shape, array)})."""
     with open(path, "rb") as f:
         raw = f.read()
     if raw[:8] != MAGIC:
@@ -155,10 +238,11 @@ def read_speki(path):
     if version != VERSION:
         raise SystemExit(f"version {version}, expected {VERSION}")
     data_off = struct.unpack("<Q", raw[16:24])[0]
+    cfg = unpack_config(raw[HEADER_BYTES:TABLE_OFF])
 
     out = {}
     for i in range(n):
-        e = HEADER_BYTES + i * ENTRY_BYTES
+        e = TABLE_OFF + i * ENTRY_BYTES
         tensor_off, n_elems = struct.unpack("<QI", raw[e:e + 12])
         dims = struct.unpack("<4I", raw[e + 12:e + 28])
         ndim, dt = raw[e + 28], raw[e + 29]
@@ -171,7 +255,7 @@ def read_speki(path):
         # array with a (3, 4) one fails for every value, which is what the
         # first version of this function did.
         out[name] = (dt, tuple(dims[:ndim]), arr.reshape(tuple(dims[:ndim])))
-    return out
+    return cfg, out
 
 
 # ─── self-test ─────────────────────────────────────────────────────────────
@@ -220,13 +304,33 @@ def self_test():
         }
         _write_safetensors(src, tensors)
 
+        # The runtime's config, from a Hugging Face style config.json. head_dim
+        # is deliberately absent: 64 // 4 = 16 has to be derived, because
+        # SmolLM2's own config omits it too.
+        cfg_json = {
+            "hidden_size": 64, "num_attention_heads": 4,
+            "num_key_value_heads": 2, "num_hidden_layers": 2,
+            "intermediate_size": 128, "vocab_size": 100,
+            "tie_word_embeddings": True, "rope_theta": 10000.0,
+            "rms_norm_eps": 1e-5, "max_position_embeddings": 512,
+        }
+        with open(os.path.join(d, "config.json"), "w") as f:
+            json.dump(cfg_json, f)
+
         n, params, size = convert(src, dst)
         check("tensor_count", n == len(tensors), str(n))
         check("param_count", params == sum(a.size for a in tensors.values()),
               str(params))
         check("file_size", size == os.path.getsize(dst), f"{size} bytes")
 
-        got = read_speki(dst)
+        cfg, got = read_speki(dst)
+        check("cfg_layers", cfg["n_layers"] == 2, str(cfg["n_layers"]))
+        check("cfg_head_dim_derived", cfg["head_dim"] == 16,
+              str(cfg["head_dim"]))
+        check("cfg_kv_heads", cfg["n_kv_heads"] == 2, str(cfg["n_kv_heads"]))
+        check("cfg_theta", cfg["rope_theta"] == 10000.0, str(cfg["rope_theta"]))
+        check("cfg_tied", cfg["flags"] == FLAG_TIED, str(cfg["flags"]))
+        check("cfg_n_pos", cfg["n_pos_max"] == 512, str(cfg["n_pos_max"]))
         check("names", set(got) == set(tensors))
         for name, a in tensors.items():
             dt, shape, arr = got[name]
@@ -242,7 +346,8 @@ def self_test():
         check("version", struct.unpack("<I", raw[8:12])[0] == VERSION)
         data_off = struct.unpack("<Q", raw[16:24])[0]
         check("data_off_aligned", data_off % ALIGN == 0, str(data_off))
-        offs = [struct.unpack("<Q", raw[24 + i * 96:32 + i * 96])[0]
+        offs = [struct.unpack("<Q", raw[TABLE_OFF + i * 96:
+                                     TABLE_OFF + 8 + i * 96])[0]
                 for i in range(n)]
         check("tensor_offsets_aligned", all(o % ALIGN == 0 for o in offs),
               str(offs))
@@ -295,9 +400,11 @@ def main(argv):
     ap.add_argument("dst", help="output .spekiw")
     ap.add_argument("--f32", action="store_true",
                     help="keep FP32 instead of converting to FP16")
+    ap.add_argument("--config",
+                    help="model config.json (default: next to the source)")
     ns = ap.parse_args(argv)
 
-    n, params, size = convert(ns.src, ns.dst, ns.f32)
+    n, params, size = convert(ns.src, ns.dst, ns.f32, ns.config)
     mib = size / (1024 * 1024)
     print(f"{ns.dst}: {n} tensors, {params / 1e6:.1f}M params, {mib:.1f} MiB, "
           f"{'fp32' if ns.f32 else 'fp16'}")

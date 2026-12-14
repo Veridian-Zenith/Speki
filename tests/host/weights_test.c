@@ -26,17 +26,20 @@ static void check(const char* name, int ok, const char* detail) {
 // ─── fixture ───────────────────────────────────────────────────────────────
 //
 // Three tensors, one of each kind the runtime reads:
-//   [0] "model.norm.weight"                     1D 4 x F32
+//   [0] "model.norm.weight"                      1D 4 x F32
 //   [1] "model.layers.0.self_attn.q_proj.weight" 2D 2x3 x F16
-//   [2] "tiny"                                  2D 2x2 x F32
+//   [2] "tiny"                                   2D 2x2 x F32
 //
 // Data offsets are 0, 16 and 32 from data_off, so the second tensor is not
 // 32-byte aligned on purpose: the kernels use unaligned loads and the parser
 // must not assume otherwise.
+//
+// Config: 2 layers, hidden 64, 4 heads of 16, 2 KV heads, vocab 100. 4*16 = 64
+// on purpose, because the parser rejects a config where that does not hold.
 
 enum { NT = 3 };
-#define FIX_DATA_OFF 312u                     // 24 + 3*96
-#define FIX_BYTES    (FIX_DATA_OFF + 48u)     // last tensor ends at 48
+#define FIX_DATA_OFF  360u                      // 72 + 3*96
+#define FIX_BYTES     (FIX_DATA_OFF + 48u)      // last tensor ends at 48
 
 static void put_u32(u8* p, u32 v) {
     p[0] = (u8)(v & 0xFF);
@@ -48,6 +51,12 @@ static void put_u32(u8* p, u32 v) {
 static void put_u64(u8* p, u64 v) {
     put_u32(p, (u32)(v & 0xFFFFFFFFu));
     put_u32(p + 4, (u32)(v >> 32));
+}
+
+static void put_f32(u8* p, fp32 v) {
+    u32 u;
+    memcpy(&u, &v, 4);
+    put_u32(p, u);
 }
 
 static void put_tensor(u8* e, u64 off, u32 n_elems, u32 ndim,
@@ -63,20 +72,37 @@ static void put_tensor(u8* e, u64 off, u32 n_elems, u32 ndim,
     strncpy((char*)e + 32, name, SPEKI_W_NAME_BYTES - 1);
 }
 
+static void put_config(u8* b) {
+    put_u32(b + 24, 2);          // n_layers
+    put_u32(b + 28, 64);         // hidden
+    put_u32(b + 32, 4);          // n_heads
+    put_u32(b + 36, 2);          // n_kv_heads
+    put_u32(b + 40, 16);         // head_dim
+    put_u32(b + 44, 128);        // intermediate
+    put_u32(b + 48, 100);        // vocab
+    put_u32(b + 52, SPEKI_W_FLAG_TIED);
+    put_f32(b + 56, 10000.0f);   // rope_theta
+    put_f32(b + 60, 1e-5f);      // rms_eps
+    put_u32(b + 64, 512);        // n_pos_max
+    put_u32(b + 68, 0);          // reserved
+}
+
 static u64 build(u8* b) {
     memset(b, 0, FIX_BYTES);
     memcpy(b, "SPEKIW01", 8);
     put_u32(b + 8, 1);                       // version
     put_u32(b + 12, NT);
     put_u64(b + 16, FIX_DATA_OFF);
+    put_config(b);
 
     const u32 d0[1] = {4};
     const u32 d1[2] = {2, 3};
     const u32 d2[2] = {2, 2};
-    put_tensor(b + 24 + 0 * 96,  0, 4, 1, d0, DT_F32, "model.norm.weight");
-    put_tensor(b + 24 + 1 * 96, 16, 6, 2, d1, DT_F16,
+    put_tensor(b + SPEKI_W_TABLE_OFF + 0 * 96,  0, 4, 1, d0, DT_F32,
+               "model.norm.weight");
+    put_tensor(b + SPEKI_W_TABLE_OFF + 1 * 96, 16, 6, 2, d1, DT_F16,
                "model.layers.0.self_attn.q_proj.weight");
-    put_tensor(b + 24 + 2 * 96, 32, 4, 2, d2, DT_F32, "tiny");
+    put_tensor(b + SPEKI_W_TABLE_OFF + 2 * 96, 32, 4, 2, d2, DT_F32, "tiny");
 
     fp32* f = (fp32*)(b + FIX_DATA_OFF);
     f[0] = 1.0f; f[1] = -2.5f; f[2] = 3.25f; f[3] = 0.5f;
@@ -91,7 +117,8 @@ static u64 build(u8* b) {
 }
 
 int main(void) {
-    printf("speki weight format (24-byte header, 96-byte entries)\n\n");
+    printf("speki weight format (24-byte header, 48-byte config, "
+           "96-byte entries)\n\n");
 
     _Alignas(32) static u8 buf[512];
     _Alignas(32) static u8 bad[512];
@@ -99,12 +126,26 @@ int main(void) {
 
     WeightSet ws;
     int rc = parse_weights(buf, n, &ws);
-    char d[128];
+    char d[160];
 
-    printf("accept:\n");
+    printf("config:\n");
     check("parse_ok", rc == SPEKI_W_OK, weights_strerror(rc));
+    snprintf(d, sizeof d, "%u layers, hidden %u, %u/%u heads x %u, vocab %u",
+             ws.cfg.n_layers, ws.cfg.hidden, ws.cfg.n_heads, ws.cfg.n_kv_heads,
+             ws.cfg.head_dim, ws.cfg.vocab);
+    check("cfg_shape", ws.cfg.n_layers == 2 && ws.cfg.hidden == 64 &&
+                       ws.cfg.n_heads == 4 && ws.cfg.n_kv_heads == 2 &&
+                       ws.cfg.head_dim == 16 && ws.cfg.vocab == 100, d);
+    check("cfg_intermediate", ws.cfg.intermediate == 128, "128");
+    check("cfg_tied", (ws.cfg.flags & SPEKI_W_FLAG_TIED) != 0, "tied");
+    snprintf(d, sizeof d, "theta=%.1f eps=%.1e n_pos=%u", ws.cfg.rope_theta,
+             ws.cfg.rms_eps, ws.cfg.n_pos_max);
+    check("cfg_rope", ws.cfg.rope_theta == 10000.0f && ws.cfg.n_pos_max == 512,
+          d);
+
+    printf("\naccept:\n");
     check("n_tensors", ws.n_tensors == NT, "3");
-    check("data_off", ws.data_off == FIX_DATA_OFF, "312");
+    check("data_off", ws.data_off == FIX_DATA_OFF, "360");
     check("find_first", weights_find(&ws, "model.norm.weight") == 0, "");
     check("find_middle",
           weights_find(&ws, "model.layers.0.self_attn.q_proj.weight") == 1, "");
@@ -122,7 +163,7 @@ int main(void) {
 
     const fp16* h = weights_f16(&w);
     const fp32* h32 = weights_f32(&w);
-    // f32 values are (i*0.5 - 1) for i in 0..5: -1.0 .. 1.5, exact in f16.
+    // Values are (i*0.5 - 1) for i in 0..5: -1.0 .. 1.5, exact in f16.
     check("f16_values", h && f16_to_f32(h[0]) == -1.0f &&
                         f16_to_f32(h[5]) == 1.5f, "-1.0 .. 1.5");
     // The typed accessors must refuse the wrong dtype instead of handing back
@@ -158,30 +199,45 @@ int main(void) {
 
     FRESH(); put_u64(bad + 16, 8);
     check("data_off_inside_table", parse_weights(bad, n, &s2) == SPEKI_W_EDATAOFF,
-          "8 < 312");
+          "8 < 360");
 
     FRESH(); put_u64(bad + 16, n + 1);
     check("data_off_past_end", parse_weights(bad, n, &s2) == SPEKI_W_EDATAOFF, "");
 
-    FRESH(); put_u64(bad + 24, n);
+    FRESH(); put_u64(bad + SPEKI_W_TABLE_OFF, n);
     check("tensor_past_end", parse_weights(bad, n, &s2) == SPEKI_W_EOFF, "");
 
-    FRESH(); bad[24 + 29] = 9;
+    FRESH(); bad[SPEKI_W_TABLE_OFF + 29] = 9;
     check("bad_dtype", parse_weights(bad, n, &s2) == SPEKI_W_EDTYPE, "9");
 
-    FRESH(); bad[24 + 28] = 0;
+    FRESH(); bad[SPEKI_W_TABLE_OFF + 28] = 0;
     check("rank_zero", parse_weights(bad, n, &s2) == SPEKI_W_ESHAPE, "");
 
-    FRESH(); put_u32(bad + 24 + 8, 5);       // 5 elements, dims say 4
+    FRESH(); put_u32(bad + SPEKI_W_TABLE_OFF + 8, 5);   // 5 elements, dims say 4
     check("n_elems_mismatch", parse_weights(bad, n, &s2) == SPEKI_W_ESHAPE,
           "5 vs 4");
 
-    FRESH(); memset(bad + 24 + 32, 'A', SPEKI_W_NAME_BYTES);
+    FRESH(); memset(bad + SPEKI_W_TABLE_OFF + 32, 'A', SPEKI_W_NAME_BYTES);
     check("name_without_nul", parse_weights(bad, n, &s2) == SPEKI_W_ENAME,
           "64 x 'A'");
 
-    FRESH(); bad[24 + 32] = 0;
+    FRESH(); bad[SPEKI_W_TABLE_OFF + 32] = 0;
     check("empty_name", parse_weights(bad, n, &s2) == SPEKI_W_ENAME, "");
+
+    // Config rejections. Each one would otherwise produce a forward pass that
+    // allocates nothing and returns zeros.
+    FRESH(); put_u32(bad + 24, 0);
+    check("cfg_no_layers", parse_weights(bad, n, &s2) == SPEKI_W_ECONFIG, "");
+
+    FRESH(); put_u32(bad + 40, 15);          // odd head_dim
+    check("cfg_odd_head_dim", parse_weights(bad, n, &s2) == SPEKI_W_ECONFIG, "");
+
+    FRESH(); put_u32(bad + 36, 8);           // more KV heads than heads
+    check("cfg_kv_gt_heads", parse_weights(bad, n, &s2) == SPEKI_W_ECONFIG, "");
+
+    FRESH(); put_u32(bad + 28, 60);          // 4 heads * 16 != 60
+    check("cfg_hidden_mismatch", parse_weights(bad, n, &s2) == SPEKI_W_ECONFIG,
+          "4*16 != 60");
 
     printf("\nfile:\n");
     char path[] = "/tmp/speki_weights_XXXXXX";
@@ -191,12 +247,13 @@ int main(void) {
     if (fd >= 0) {
         ssize_t wr = write(fd, buf, (size_t)n);
         close(fd);
-        check("write_fixture", wr == (ssize_t)n, "360 bytes");
+        check("write_fixture", wr == (ssize_t)n, "408 bytes");
 
         WeightSet fs;
         int orc = weights_open(path, &fs);
         check("open_ok", orc == SPEKI_W_OK, weights_strerror(orc));
         check("open_count", fs.n_tensors == NT, "");
+        check("open_config", fs.cfg.n_layers == 2 && fs.cfg.hidden == 64, "");
         check("open_map_len", fs.map_len == 4096, "one page");
 
         Weight ow;

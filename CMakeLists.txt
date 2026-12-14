@@ -168,4 +168,20 @@ if(SPEKI_HOST_TESTS)
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/.."
   )
   add_test(NAME weights_format COMMAND speki_weights_host)
+
+  # Prints the config and tensor list of a .spekiw file through the runtime's
+  # own header, so a conversion can be checked before the forward pass exists.
+  add_executable(speki_weights_dump EXCLUDE_FROM_ALL
+    tools/inspect/weights_dump.c
+  )
+  target_include_directories(speki_weights_dump PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+  )
+  target_compile_options(speki_weights_dump PRIVATE
+    -O2 -Wall -Wextra -march=native
+  )
+  target_link_libraries(speki_weights_dump PRIVATE)
+  set_target_properties(speki_weights_dump PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/.."
+  )
 endif()

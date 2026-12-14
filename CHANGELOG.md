@@ -46,6 +46,19 @@ useful part.
   BF16) into that file. `--self-test` builds a synthetic safetensors file,
   converts it and checks the result byte for byte, so the converter is tested
   without a download.
+- The weight file carries the model config: layers, hidden, heads, KV heads,
+  head dimension, intermediate size, vocab, rope theta, RMS epsilon, max
+  positions, and whether the embeddings are tied to `lm_head`. The runtime has
+  no per-model constants, which is what the custom model needs.
+- `tools/inspect/weights_dump.c` and the `speki_weights_dump` target: prints
+  the config and every tensor of a `.spekiw` file through the runtime's own
+  header.
+- First real conversion: SmolLM2-135M, 272 tensors, 134.5M params, 257 MiB in
+  1.6 s. The reader accepts it, the config comes out as 30 layers, hidden 576,
+  9 heads x 64, 3 KV heads, vocab 49152, rope theta 100000, tied embeddings,
+  and all 272 tensors match the source after the BF16 to FP16 conversion.
+  Note the theta: the model card's 100000 is not the 10000 every example
+  uses, which is why it is read from the config instead of assumed.
 
 ### Changed
 

@@ -523,7 +523,8 @@ void mul_f32(fp32* __restrict__ y, const fp32* __restrict__ x, u32 n) {
 // rope_fill_f32(cos, sin, n_pos, half, theta)
 //   cos, sin: fp32*, n_pos*half each, filled as [position][pair]
 //   half:     head_dim / 2
-//   theta:    rope base, 10000 for SmolLM2
+//   theta:    rope base from the model config (SmolLM2-135M uses 100000,
+//             Llama 2 uses 10000 -- do not guess, read it)
 __attribute__((no_stack_protector, noinline))
 void rope_fill_f32(fp32* __restrict__ cos, fp32* __restrict__ sin,
                    u32 n_pos, u32 half, fp32 theta) {
